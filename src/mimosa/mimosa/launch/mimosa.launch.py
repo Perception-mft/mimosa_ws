@@ -71,8 +71,7 @@ def _launch(context):
     use_imu_error = LaunchConfiguration("imu_error").perform(context).lower() == "true"
     imu_error_input_topic = LaunchConfiguration("imu_error_input_topic").perform(context)
     imu_error_output_topic = LaunchConfiguration("imu_error_output_topic").perform(context)
-    if profile == "m113":
-        defaults[0] = imu_error_output_topic if use_imu_error else imu_error_input_topic
+
 
     inputs = [
         LaunchConfiguration("imu_topic").perform(context) or defaults[0],
@@ -139,12 +138,12 @@ def _launch(context):
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument("profile", default_value="hornbill"),
+        DeclareLaunchArgument("profile", default_value="m113"),
         DeclareLaunchArgument("viz", default_value="true"),
         DeclareLaunchArgument("rviz_gpu", default_value="true"),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
         DeclareLaunchArgument("config_override", default_value=""),
-        DeclareLaunchArgument("imu_error", default_value="false"),
+        DeclareLaunchArgument("imu_error", default_value="true"),
         DeclareLaunchArgument("imu_error_profile", default_value="MS3025"),
         DeclareLaunchArgument("imu_error_input_topic", default_value="/sensing/imu/imu_raw"),
         DeclareLaunchArgument("imu_error_output_topic", default_value="/sensing/imu/imu_error"),
