@@ -63,6 +63,7 @@ graph:
 
 
 lidar:
+  sensor_frame: mimosa_lidar
   manager:
     log_level: warn
     enabled: true
@@ -147,6 +148,7 @@ lidar:
     max_error: 0.5075
 
 radar:
+  sensor_frame: mimosa_radar
   manager:
     log_level: warn
     use_to_init: false
@@ -164,6 +166,7 @@ radar:
     noise_sigma: 0.037527767
 
 odometry:
+  sensor_frame: mimosa_odometry
   manager:
     log_level: warn
     # The M113 profile has no external odometry input.

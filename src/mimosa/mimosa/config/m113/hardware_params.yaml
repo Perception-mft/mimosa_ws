@@ -10,19 +10,16 @@ imu:
 
 lidar:
   topic: /sensing/lidar/Front/pointcloud_raw
-  sensor_frame: mimosa_lidar
   # Body-to-sensor pose: [x, y, z, qx, qy, qz, qw].
   T_B_S: [1.44, 0.0, 1.28, 0.0, 0.0, 0.0, 1.0]
   T_B_OdometryLoggerFrame: [1.44, 0.0, 1.28, 0.0, 0.0, 0.0, 1.0]
 
 radar:
   topic: /radar/cloud
-  sensor_frame: mimosa_radar
   # Body-to-sensor pose: [x, y, z, qx, qy, qz, qw].
   T_B_S: [0.08373, 0.0213, 0.02691, 0.6830127, 0.1830128, -0.1830128, 0.6830127]
 
 odometry:
   topic: ""
-  sensor_frame: mimosa_odometry
   # Body-to-sensor pose: [x, y, z, qx, qy, qz, qw].
   T_B_S: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
