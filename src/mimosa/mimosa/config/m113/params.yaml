@@ -35,7 +35,7 @@ imu:
     use_2nd_order_coriolis: false
     use_estimated_gravity: false
     gravity: [0.0, 0.0, -9.81000062] # [m/s^2] Gravity vector in the navigation frame
-    gravity_aligned_initialization: false
+    gravity_aligned_initialization: true
 
 graph:
   manager:
@@ -74,7 +74,7 @@ lidar:
   T_B_OdometryLoggerFrame: [1.44, 0.0, 1.28, 0.0, 0.0, 0.0, 1.0] # x, y, z, x, y, z, w
   manager:
     log_level: warn
-    enabled: true
+    enabled: false
     use_to_init: true
     reliable_qos: true
     initial_skip: 2 # number of initial pointclouds to drop

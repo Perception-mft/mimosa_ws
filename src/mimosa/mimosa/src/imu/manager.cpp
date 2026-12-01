@@ -160,13 +160,14 @@ void Manager::callback(const sensor_msgs::msg::Imu::ConstSharedPtr msg)
       "{} "
       "Propagated ts: {}",
       it_current->first, propagated_upto_ts_);
-    nav_state = propagation_base_state_.navState();
+    nav_state = propagation_nav_state_;
     } else {  // Normal case where we need to integrate the new IMU measurement
       if (propagated_upto_ts_ < it_previous->first) {
       // Normally we will always be doing 1 step propagation, but if we have missed some imu
-      // measurements, we need to propagate up to the current imu measurement
+      // measurements (or a correction moved the base back), catch up to the previous sample
+      // starting from the rolling propagation state.
         updatePreintegrationTo(
-          propagation_base_state_.ts(), it_previous->first, propagation_base_state_.imuBias(),
+          propagated_upto_ts_, it_previous->first, propagation_base_state_.imuBias(),
           propagation_preintegrator_);
         propagated_upto_ts_ = it_previous->first;
       }
@@ -183,8 +184,17 @@ void Manager::callback(const sensor_msgs::msg::Imu::ConstSharedPtr msg)
 
     // Predict the state
       nav_state = propagation_preintegrator_->predict(
-        propagation_base_state_.navState(), propagation_base_state_.imuBias(),
+        propagation_nav_state_, propagation_base_state_.imuBias(),
         propagation_base_state_.gravity());
+
+      // Re-anchor the preintegrator at the predicted state. GTSAM is built with tangent-space
+      // preintegration, whose rotation update is only first order in the accumulated rotation.
+      // Integrating from a single anchor for the whole run (IMU-only mode, where no correction
+      // ever resets the base) lets that error grow with the total rotation and causes drift.
+      // Restarting every sample keeps the accumulated rotation at one IMU step. The bias is
+      // unchanged, so the prediction is identical to a long preintegration up to that error.
+      propagation_nav_state_ = nav_state;
+      propagation_preintegrator_->resetIntegrationAndSetBias(propagation_base_state_.imuBias());
     }
     propagation_base_state = propagation_base_state_;
   }
@@ -618,6 +628,7 @@ void Manager::setPropagationBaseState(const State & state)
   std::lock_guard<std::mutex> lock(propagation_mutex_);
   if (state.ts() >= propagation_base_state_.ts()) {
     propagation_base_state_ = state;
+    propagation_nav_state_ = state.navState();
     propagation_preintegrator_->resetIntegrationAndSetBias(propagation_base_state_.imuBias());
     propagated_upto_ts_ = propagation_base_state_.ts();
   }
