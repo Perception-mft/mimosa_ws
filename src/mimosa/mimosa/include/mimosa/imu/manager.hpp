@@ -106,7 +106,12 @@ private:
 
   // Propagation
   std::unique_ptr<gtsam::PreintegratedImuMeasurements> propagation_preintegrator_;
+  // Graph state that the current propagation is derived from. It is only replaced by
+  // setPropagationBaseState() and is used to detect stale predictions after a correction.
   State propagation_base_state_;
+  // Rolling start of the propagation preintegrator. It is re-anchored to the latest predicted
+  // state after every IMU sample so the preintegration horizon stays one IMU period long.
+  gtsam::NavState propagation_nav_state_;
   double propagated_upto_ts_ = 0;
   std::mutex propagation_mutex_;
   std::function<void(double)> measurement_callback_;
