@@ -169,7 +169,10 @@ protected:
     return true;  // Don't skip
   }
 
-  inline bool validateTimestamp(const typename MsgT::ConstSharedPtr msg)
+  // Templated so that derived managers accepting more than one message type (e.g. radar
+  // PointCloud2 and RadarScan) can reuse the common validations
+  template <typename M = MsgT>
+  inline bool validateTimestamp(const std::shared_ptr<const M> & msg)
   {
     header_ts_ = rclcpp::Time(msg->header.stamp).seconds();
 
@@ -185,17 +188,18 @@ protected:
     return true;
   }
 
-  inline bool validateMessage(const typename MsgT::ConstSharedPtr msg)
+  template <typename M = MsgT>
+  inline bool validateMessage(const std::shared_ptr<const M> & msg)
   {
     // For a pointcloud the only check is that the data is not empty since actual checks by parsing are handled in the individual managers
-    if constexpr (std::is_same<MsgT, sensor_msgs::msg::PointCloud2>::value) {
+    if constexpr (std::is_same<M, sensor_msgs::msg::PointCloud2>::value) {
       if (msg->data.empty()) {
         logger_->warn("Received empty message. Ignoring this measurement");
         return false;
       }
     }
     // For odometry we can check that the values
-    if constexpr (std::is_same<MsgT, nav_msgs::msg::Odometry>::value) {
+    if constexpr (std::is_same<M, nav_msgs::msg::Odometry>::value) {
       if (
         std::isnan(msg->pose.pose.position.x) || std::isnan(msg->pose.pose.position.y) ||
         std::isnan(msg->pose.pose.position.z)) {
@@ -213,10 +217,11 @@ protected:
   }
 
   // If true, this function will set the value of header_ts_
-  inline bool passesCommonValidations(const typename MsgT::ConstSharedPtr msg)
+  template <typename M = MsgT>
+  inline bool passesCommonValidations(const std::shared_ptr<const M> & msg)
   {
-    return isEnabled() && isImuReady() && handleInitialSkip() && validateTimestamp(msg) &&
-           validateMessage(msg);
+    return isEnabled() && isImuReady() && handleInitialSkip() && validateTimestamp<M>(msg) &&
+           validateMessage<M>(msg);
   }
 
   bool handleDeclarationResult(graph::Manager::DeclarationResult result)

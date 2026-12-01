@@ -16,6 +16,7 @@ find_package(geometry_msgs REQUIRED)
 find_package(mimosa_msgs REQUIRED)
 find_package(nav_msgs REQUIRED)
 find_package(pcl_conversions REQUIRED)
+find_package(radar_msgs REQUIRED)
 find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
@@ -45,7 +46,7 @@ target_include_directories(${PROJECT_NAME}_lib PUBLIC
   $<INSTALL_INTERFACE:include>
   ${PCL_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
 ament_target_dependencies(${PROJECT_NAME}_lib
-  cv_bridge geometry_msgs mimosa_msgs nav_msgs pcl_conversions rclcpp
+  cv_bridge geometry_msgs mimosa_msgs nav_msgs pcl_conversions radar_msgs rclcpp
   sensor_msgs std_msgs tf2_ros visualization_msgs)
 target_link_libraries(${PROJECT_NAME}_lib
   config_utilities::config_utilities ${PCL_LIBRARIES} gtsam gtsam_unstable
@@ -70,7 +71,7 @@ install(PROGRAMS
 
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(
-  cv_bridge geometry_msgs mimosa_msgs nav_msgs pcl_conversions rclcpp
+  cv_bridge geometry_msgs mimosa_msgs nav_msgs pcl_conversions radar_msgs rclcpp
   sensor_msgs std_msgs tf2_ros visualization_msgs)
 ament_package()
 

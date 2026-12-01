@@ -34,7 +34,7 @@ imu:
     use_2nd_order_coriolis: false
     use_estimated_gravity: false
     gravity: [0.0, 0.0, -9.81000062] # [m/s^2] Gravity vector in the navigation frame
-    gravity_aligned_initialization: false
+    gravity_aligned_initialization: true
 
 graph:
   manager:
@@ -154,9 +154,9 @@ lidar:
     max_error: 0.5075
 
 radar:
-  topic: /radar/cloud
+  topic: /awsim/sensing/radar/front/radar_scan
   sensor_frame: mimosa_radar
-  T_B_S: [0.08373, 0.0213, 0.02691, 0.6830127, 0.1830128, -0.1830128, 0.6830127] # x, y, z, x, y, z, w
+  T_B_S: [1.44, 0.0, 1.5, 0.0, 0.0, 0.0, 1.0] # x, y, z, x, y, z, w
   manager:
     log_level: warn
     use_to_init: false
@@ -164,12 +164,15 @@ radar:
     reliable_qos: false
     initial_skip: 2 # number of initial pointclouds to drop
     ts_offset: 0
+    msg_type: auto # auto (detect from topic type), pointcloud2 (sensor_msgs/PointCloud2) or radar_scan (radar_msgs/RadarScan)
+    imu_wait_timeout_s: 0.1 # wait for the IMU buffer to cover the radar frame (IMU can lag during smoother updates)
+    azimuth_clockwise: true # RadarScan only: AWSIM publishes azimuth positive to the right (Unity is left-handed)
     is_exposure_compensated: false # If false, then the timestamp will be shifted by frame_ms/2
     range_min: 0.1
-    range_max: 16
-    threshold_azimuth_deg: 60
+    range_max: 100 # AWSIM front radar returns span ~8-56 m
+    threshold_azimuth_deg: 80 # AWSIM front radar FOV reaches ~+-71 deg
     threshold_elevation_deg: 60
-    filter_min_db: 5
+    filter_min_db: -100 # AWSIM amplitude is not calibrated dB (repeats per return index); effectively disabled
     frame_ms: 18.5
     noise_sigma: 0.037527767
 

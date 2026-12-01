@@ -129,6 +129,7 @@ void Manager::callback(const sensor_msgs::msg::Imu::ConstSharedPtr msg)
       propagate = true;
     }
   }
+  buffer_cv_.notify_all();
 
   if (measurement_callback_) {
     measurement_callback_(ts);
@@ -384,6 +385,14 @@ V6D Manager::interpolateMeasurement(
   // Now the actual interpolation
   const double ratio = (ts - ts1) / (ts2 - ts1);
   return meas1 + (meas2 - meas1) * ratio;
+}
+
+bool Manager::waitForMeasurementsUpTo(const double ts, const double timeout_s)
+{
+  std::unique_lock<std::mutex> lock(buffer_mutex_);
+  return buffer_cv_.wait_for(
+    lock, std::chrono::duration<double>(timeout_s),
+    [this, ts]() { return !buffer_.empty() && buffer_.back().first >= ts; });
 }
 
 void Manager::getInterpolatedMeasurements(

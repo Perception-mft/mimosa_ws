@@ -17,6 +17,7 @@
   <depend>mimosa_msgs</depend>
   <depend>nav_msgs</depend>
   <depend>pcl_conversions</depend>
+  <depend>radar_msgs</depend>
   <depend>rclcpp</depend>
   <depend>spdlog</depend>
   <depend>sensor_msgs</depend>

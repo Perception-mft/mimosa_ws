@@ -27,6 +27,8 @@
 #include <gtsam/slam/BetweenFactor.h>
 
 // C++
+#include <chrono>
+#include <condition_variable>
 #include <deque>
 #include <optional>
 
@@ -97,6 +99,7 @@ private:
   // Member variables
   ImuBuffer buffer_;
   std::mutex buffer_mutex_;
+  std::condition_variable buffer_cv_;  // Notified whenever a measurement is added to buffer_
   std::optional<double> orientation_yaw_;
   bool has_recieved_first_message_ = false;
   std::shared_ptr<gtsam::PreintegrationParams> preintegrator_params_;
@@ -155,6 +158,10 @@ public:
     const double ts_start, const double ts_end, ImuBuffer & measurements,
     const bool dont_interpolate_first_measurement = false);
   size_t getNumMeasurementsBetween(const double t1, const double t2);
+  // Blocks until the buffer holds a measurement at or after ts, or until timeout_s elapses.
+  // Returns true if the buffer covers ts. Use before querying measurements for a sensor whose
+  // messages can arrive ahead of the IMU (e.g. while the IMU callback waits on a graph update).
+  bool waitForMeasurementsUpTo(const double ts, const double timeout_s);
   void addImuFactor(
     const double ts_0, const double ts_1, const gtsam::imuBias::ConstantBias & bias_0,
     const gtsam::Key key_0, const gtsam::Key key_1, gtsam::NonlinearFactorGraph & graph);

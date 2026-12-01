@@ -6,6 +6,8 @@
 
 #include "mimosa/radar/manager.hpp"
 
+#include <fmt/ranges.h>
+
 namespace mimosa
 {
 namespace radar
@@ -20,7 +22,78 @@ Manager::Manager(
   pub_filtered_points_ =
     pnh.create_publisher<sensor_msgs::msg::PointCloud2>("radar/manager/filtered_points", 1);
 
-  subscribeIfEnabled(pnh);
+  if (config_.msg_type == "radar_scan") {
+    subscribeScanIfEnabled(pnh);
+  } else if (config_.msg_type == "pointcloud2") {
+    subscribeIfEnabled(pnh);
+  } else {
+    startAutoDetect(pnh);
+  }
+}
+
+void Manager::startAutoDetect(rclcpp::Node & node)
+{
+  if (!isEnabled()) {
+    return;
+  }
+  // Resolve the internal topic name so that launch-file remappings are taken into account
+  const std::string topic = node.get_node_topics_interface()->resolve_topic_name(
+    manager_type_ + "/manager/" + manager_type_ + "_in");
+  if (tryAutoDetect(node, topic)) {
+    return;
+  }
+  logger_->info("Waiting for a publisher on {} to detect the radar message type", topic);
+  detect_timer_ = node.create_wall_timer(
+    std::chrono::duration<double>(config_.auto_detect_period_s), [this, &node, topic]() {
+      if (tryAutoDetect(node, topic)) {
+        detect_timer_->cancel();
+      }
+    },
+    callback_group_);
+}
+
+bool Manager::tryAutoDetect(rclcpp::Node & node, const std::string & topic)
+{
+  static const std::string kPointCloud2 = "sensor_msgs/msg/PointCloud2";
+  static const std::string kRadarScan = "radar_msgs/msg/RadarScan";
+
+  const auto topics = node.get_topic_names_and_types();
+  const auto it = topics.find(topic);
+  if (it == topics.end()) {
+    return false;
+  }
+  for (const auto & type : it->second) {
+    if (type == kPointCloud2) {
+      logger_->info("Detected {} on {}", type, topic);
+      subscribeIfEnabled(node);
+      return true;
+    }
+    if (type == kRadarScan) {
+      logger_->info("Detected {} on {}", type, topic);
+      subscribeScanIfEnabled(node);
+      return true;
+    }
+  }
+  logger_->error(
+    "Topic {} has unsupported type(s) [{}]. Expected {} or {}", topic,
+    fmt::join(it->second, ", "), kPointCloud2, kRadarScan);
+  return false;
+}
+
+void Manager::subscribeScanIfEnabled(rclcpp::Node & node)
+{
+  if (!isEnabled()) {
+    return;
+  }
+  rclcpp::SubscriptionOptions options;
+  options.callback_group = callback_group_;
+  auto qos = rclcpp::SensorDataQoS();
+  if (config_.base.reliable_qos) {
+    qos.reliable();
+  }
+  sub_scan_ = node.create_subscription<radar_msgs::msg::RadarScan>(
+    manager_type_ + "/manager/" + manager_type_ + "_in", qos,
+    [this](const radar_msgs::msg::RadarScan::ConstSharedPtr msg) { callbackScan(msg); }, options);
 }
 
 void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
@@ -29,7 +102,50 @@ void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
   if (!passesCommonValidations(msg)) {
     return;
   }
+  setCorrectedTimestamp();
 
+  Stopwatch sw_preprocess;
+  pcl::PointCloud<mmWavePoint> points;
+  static const PType point_type = decodePointType(msg->fields);
+  switch (point_type) {
+    case PType::Rio:
+      convert<rioPoint>(msg, points);
+      break;
+    case PType::mmWave:
+      convert<mmWavePoint>(msg, points);
+      break;
+    default:
+      throw std::runtime_error("Unsupported point type");
+  }
+  preprocess(points);
+  debug_msg_.t_preprocess = sw_preprocess.elapsedMs();
+
+  process(sw);
+}
+
+void Manager::callbackScan(const radar_msgs::msg::RadarScan::ConstSharedPtr msg)
+{
+  Stopwatch sw;
+  if (!passesCommonValidations<radar_msgs::msg::RadarScan>(msg)) {
+    return;
+  }
+  if (msg->returns.empty()) {
+    logger_->warn("Received RadarScan with no returns. Ignoring this measurement");
+    return;
+  }
+  setCorrectedTimestamp();
+
+  Stopwatch sw_preprocess;
+  pcl::PointCloud<mmWavePoint> points;
+  convert(msg, points);
+  preprocess(points);
+  debug_msg_.t_preprocess = sw_preprocess.elapsedMs();
+
+  process(sw);
+}
+
+void Manager::setCorrectedTimestamp()
+{
   // The timestamp should always be in the center of the exposure. If it is not, then this should be compensated for.
   corrected_ts_ = header_ts_ + (config_.is_exposure_compensated ? 0 : config_.frame_ms * 1e-3 / 2);
   logger_->debug("Header timestamp: {}, Corrected timestamp: {}", header_ts_, corrected_ts_);
@@ -39,22 +155,22 @@ void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
     first = false;
     broadcastStaticTransform(corrected_ts_);
   }
+}
 
-  static const PType point_type = decodePointType(msg->fields);
-  switch (point_type) {
-    case PType::Rio:
-      preprocess<rioPoint>(msg);
-      break;
-    case PType::mmWave:
-      preprocess<mmWavePoint>(msg);
-      break;
-    default:
-      throw std::runtime_error("Unsupported point type");
-  }
-
+void Manager::process(Stopwatch & sw)
+{
   logger_->trace("Getting angular velocity");
   V3D angular_velocity_mean = V3D::Zero();
   ImuBuffer imu_measurements;
+  const double ts_imu_end = corrected_ts_ + config_.frame_ms * 1e-3 / 2;
+  // Radar runs in its own callback group, so it can get ahead of the IMU buffer whenever the IMU
+  // callback is waiting on the graph mutex during a smoother update. Wait for the IMU to catch up.
+  if (!imu_manager_->waitForMeasurementsUpTo(ts_imu_end, config_.imu_wait_timeout_s)) {
+    logger_->warn(
+      "IMU buffer did not reach radar frame end ts {} within {} s. Skipping radar frame.",
+      ts_imu_end, config_.imu_wait_timeout_s);
+    return;
+  }
   try {
     imu_manager_->getInterpolatedMeasurements(
       corrected_ts_ - config_.frame_ms * 1e-3 / 2, corrected_ts_ + config_.frame_ms * 1e-3 / 2,
@@ -103,18 +219,15 @@ void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
   debug_msg_.header.stamp = toStamp(corrected_ts_);
   debug_msg_.t_full = sw.elapsedMs();
   logger_->debug(
-    "Finished processing pointcloud in {} ms. Was assigned key: {}", debug_msg_.t_full,
+    "Finished processing radar measurement in {} ms. Was assigned key: {}", debug_msg_.t_full,
     gdkf(new_key_));
   pub_debug_->publish(debug_msg_);
 }
 
 template <typename PointT>
-void Manager::preprocess(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
+void Manager::convert(
+  const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg, pcl::PointCloud<mmWavePoint> & points)
 {
-  Stopwatch sw;
-  pcl::PointCloud<mmWavePoint> points;
-
-  // Convert the cloud
   if constexpr (std::is_same<PointT, mmWavePoint>::value) {
     pcl::fromROSMsg(*msg, points);
   } else if constexpr (std::is_same<PointT, rioPoint>::value) {
@@ -132,6 +245,31 @@ void Manager::preprocess(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg
   } else {
     throw std::runtime_error("Unsupported point type");
   }
+}
+
+void Manager::convert(
+  const radar_msgs::msg::RadarScan::ConstSharedPtr msg, pcl::PointCloud<mmWavePoint> & points)
+{
+  // RadarReturn is spherical (REP-103: azimuth anticlockwise positive, elevation negative below).
+  // Some sources (e.g. AWSIM) publish azimuth clockwise positive; flip it back to REP-103.
+  const float azimuth_sign = config_.azimuth_clockwise ? -1.0f : 1.0f;
+  const float elevation_sign = config_.invert_elevation ? -1.0f : 1.0f;
+  points.resize(msg->returns.size());
+  for (size_t i = 0; i < msg->returns.size(); i++) {
+    const auto & r = msg->returns[i];
+    const float azimuth = azimuth_sign * r.azimuth;
+    const float elevation = elevation_sign * r.elevation;
+    const float cos_el = std::cos(elevation);
+    points[i].x = r.range * cos_el * std::cos(azimuth);
+    points[i].y = r.range * cos_el * std::sin(azimuth);
+    points[i].z = r.range * std::sin(elevation);
+    points[i].intensity = r.amplitude;
+    points[i].velocity = r.doppler_velocity;
+  }
+}
+
+void Manager::preprocess(const pcl::PointCloud<mmWavePoint> & points)
+{
   debug_msg_.n_points_in = points.size();
 
   // Filter the pointcloud
@@ -177,7 +315,6 @@ void Manager::preprocess(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg
   publishCloud(pub_filtered_points_, valid_points, config_.base.sensor_frame, corrected_ts_);
 
   logger_->debug("Valid targets: {}", valid_targets_.size());
-  debug_msg_.t_preprocess = sw.elapsedMs();
 }
 
 void Manager::getFactors(gtsam::NonlinearFactorGraph & new_factors) {}
@@ -195,6 +332,11 @@ void declare_config(ManagerConfig & config)
     NameSpace ns("radar");
     {
       NameSpace ns("manager");
+      field(config.msg_type, "msg_type", "auto|pointcloud2|radar_scan");
+      field(config.imu_wait_timeout_s, "imu_wait_timeout_s", "s");
+      field(config.auto_detect_period_s, "auto_detect_period_s", "s");
+      field(config.azimuth_clockwise, "azimuth_clockwise", "bool");
+      field(config.invert_elevation, "invert_elevation", "bool");
       field(config.is_exposure_compensated, "is_exposure_compensated", "bool");
       field(config.range_min, "range_min", "m");
       field(config.range_max, "range_max", "m");
@@ -205,6 +347,12 @@ void declare_config(ManagerConfig & config)
       field(config.noise_sigma, "noise_sigma", "float");
     }
   }
+
+  checkCondition(
+    config.msg_type == "auto" || config.msg_type == "pointcloud2" ||
+      config.msg_type == "radar_scan",
+    "radar.manager.msg_type must be one of 'auto', 'pointcloud2' or 'radar_scan'");
+  check(config.auto_detect_period_s, GT, 0.0f, "auto_detect_period_s");
 }
 
 }  // namespace radar
