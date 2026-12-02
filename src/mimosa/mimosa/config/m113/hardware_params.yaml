@@ -1,0 +1,25 @@
+# M113 physical configuration. Keep deployment-specific topics, sensor
+# installation poses, and the robot envelope separate from algorithm tuning.
+
+platform:
+  # Robot self-filter box in the body frame: [width, length, height] [m].
+  size: [3.0, 6.0, 5.0]
+
+imu:
+  topic: /awsim/sensing/imu/data
+
+lidar:
+  topic: /awsim/sensing/lidar/Front/pointcloud_raw
+  # Body-to-sensor pose: [x, y, z, qx, qy, qz, qw].
+  T_B_S: [1.44, 0.0, 1.2, 0.0, 0.0, 0.0, 1.0]
+  T_B_OdometryLoggerFrame: [1.44, 0.0, 1.28, 0.0, 0.0, 0.0, 1.0]
+
+radar:
+  topic: /radar/cloud
+  # Body-to-sensor pose: [x, y, z, qx, qy, qz, qw].
+  T_B_S: [0.08373, 0.0213, 0.02691, 0.6830127, 0.1830128, -0.1830128, 0.6830127]
+
+odometry:
+  topic: ""
+  # Body-to-sensor pose: [x, y, z, qx, qy, qz, qw].
+  T_B_S: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]
