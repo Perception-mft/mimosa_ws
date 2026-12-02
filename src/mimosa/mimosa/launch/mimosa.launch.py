@@ -24,6 +24,10 @@ PROFILES = {
     "m113": ("/sensing/imu/imu_error", "/sensing/lidar/Front/pointcloud_raw", "/radar/cloud", "", "../os_dummy.json"),
 }
 
+PROFILE_CONFIGS = {
+    "m113": ("hardware_params.yaml", "mimosa_params.yaml"),
+}
+
 
 def _flatten(value, prefix=""):
     result = {}
@@ -51,8 +55,10 @@ def _launch(context):
 
     share = get_package_share_directory("mimosa")
     profile_dir = os.path.join(share, "config", profile)
-    with open(os.path.join(profile_dir, "params.yaml"), encoding="utf-8") as stream:
-        params = _flatten(yaml.safe_load(stream))
+    params = {}
+    for config_file in PROFILE_CONFIGS.get(profile, ("params.yaml",)):
+        with open(os.path.join(profile_dir, config_file), encoding="utf-8") as stream:
+            params.update(_flatten(yaml.safe_load(stream)))
 
     with open(os.path.join(share, "model", "m113.urdf"), encoding="utf-8") as stream:
         robot_description = stream.read()
@@ -61,8 +67,15 @@ def _launch(context):
     with open(metadata_path, encoding="utf-8") as stream:
         params.update(_flatten(json.load(stream), "lidar.sensor"))
 
-    override = LaunchConfiguration("config_override").perform(context)
-    if override:
+    overrides = [
+        path
+        for path in LaunchConfiguration("config_overrides").perform(context).split(os.pathsep)
+        if path
+    ]
+    legacy_override = LaunchConfiguration("config_override").perform(context)
+    if legacy_override:
+        overrides.append(legacy_override)
+    for override in overrides:
         with open(override, encoding="utf-8") as stream:
             params.update(_flatten(yaml.safe_load(stream)))
 
@@ -142,6 +155,14 @@ def generate_launch_description():
         DeclareLaunchArgument("viz", default_value="true"),
         DeclareLaunchArgument("rviz_gpu", default_value="true"),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
+        DeclareLaunchArgument(
+            "config_overrides",
+            default_value="",
+            description=(
+                f"Ordered list of YAML override files separated by '{os.pathsep}'. "
+                "Later files take precedence."
+            ),
+        ),
         DeclareLaunchArgument("config_override", default_value=""),
         DeclareLaunchArgument("imu_error", default_value="true"),
         DeclareLaunchArgument("imu_error_profile", default_value="MS3025"),
