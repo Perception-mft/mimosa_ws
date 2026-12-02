@@ -10,16 +10,21 @@ Usage:
 
 Starts MIMOSA, records all topics to OUTPUT_BAG, and plays all topics from
 INPUT_BAG. When playback ends, the recording is stopped cleanly and
-factor_graph_state_report.py is run on the new bag.
+factor_graph_state_report.py and plot_imu_report.py are run on the new bag.
+Topic names for the reports are read from the profile's hardware_params.yaml.
 
 Defaults:
   MIMOSA profile       m113
+  IMU error model      enabled
+  IMU error profile    MS3025
   RViz visualization  enabled
   simulated time      enabled
   playback clock      enabled
 
 Options:
   --profile NAME          MIMOSA sensor profile (default: m113)
+  --imu-error-model BOOL  Enable/disable the IMU error-model node (default: true)
+  --imu-error-profile NAME  IMU error profile (default: MS3025)
   --viz BOOL              Enable/disable RViz: true or false (default: true)
   --rviz-gpu BOOL         Enable/disable RViz discrete-GPU hints (default: true)
   --config-override FILE  YAML file whose values override the profile config
@@ -31,7 +36,9 @@ Options:
   --launch-arg ARG        Extra launch argument, such as imu_topic:=/imu (repeatable)
   --record-arg ARG        Extra ros2 bag record argument (repeatable)
   --play-arg ARG          Extra ros2 bag play argument (repeatable)
-  --report-arg ARG        Extra report argument (repeatable)
+  --report-arg ARG        Extra factor-graph report argument (repeatable)
+  --imu-report-output FILE  IMU report path (default: OUTPUT_BAG/imu_report.html)
+  --imu-report-arg ARG    Extra plot_imu_report.py argument (repeatable)
   -h, --help              Show this help
 
 OUTPUT_BAG must not already exist because ros2 bag record creates it.
@@ -63,6 +70,8 @@ normalize_bool() {
 PROFILE=m113
 VIZ=true
 RVIZ_GPU=true
+IMU_ERROR_MODEL=true
+IMU_ERROR_PROFILE=MS3025
 CONFIG_OVERRIDE=
 STARTUP_DELAY=2
 RECORD_DELAY=1
@@ -73,11 +82,13 @@ EXTRA_LAUNCH_ARGS=()
 EXTRA_RECORD_ARGS=()
 EXTRA_PLAY_ARGS=()
 EXTRA_REPORT_ARGS=()
+IMU_REPORT_OUTPUT=
+EXTRA_IMU_REPORT_ARGS=()
 POSITIONAL=()
 
 while (($#)); do
   case "$1" in
-    --profile|--viz|--rviz-gpu|--config-override|--startup-delay|--record-delay|--rate|--start-offset|--report-output|--launch-arg|--record-arg|--play-arg|--report-arg)
+    --profile|--imu-error-model|--imu-error-profile|--viz|--rviz-gpu|--config-override|--startup-delay|--record-delay|--rate|--start-offset|--report-output|--imu-report-output|--imu-report-arg|--launch-arg|--record-arg|--play-arg|--report-arg)
       (($# >= 2)) || die "$1 requires a value"
       option=$1
       value=$2
@@ -86,12 +97,16 @@ while (($#)); do
         --profile) PROFILE=$value ;;
         --viz) VIZ=$(normalize_bool "$value") || die "--viz must be true or false" ;;
         --rviz-gpu) RVIZ_GPU=$(normalize_bool "$value") || die "--rviz-gpu must be true or false" ;;
+        --imu-error-model) IMU_ERROR_MODEL=$(normalize_bool "$value") || die "--imu-error-model must be true or false" ;;
+        --imu-error-profile) IMU_ERROR_PROFILE=$value ;;
         --config-override) CONFIG_OVERRIDE=$value ;;
         --startup-delay) STARTUP_DELAY=$value ;;
         --record-delay) RECORD_DELAY=$value ;;
         --rate) PLAYBACK_RATE=$value ;;
         --start-offset) START_OFFSET=$value ;;
         --report-output) REPORT_OUTPUT=$value ;;
+        --imu-report-output) IMU_REPORT_OUTPUT=$value ;;
+        --imu-report-arg) EXTRA_IMU_REPORT_ARGS+=("$value") ;;
         --launch-arg) EXTRA_LAUNCH_ARGS+=("$value") ;;
         --record-arg) EXTRA_RECORD_ARGS+=("$value") ;;
         --play-arg) EXTRA_PLAY_ARGS+=("$value") ;;
@@ -186,11 +201,30 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+# Read a dotted key (e.g. imu.topic) from the profile's hardware_params.yaml.
+hardware_param() {
+  python3 - "$HARDWARE_PARAMS" "$1" <<'PY'
+import sys, yaml
+value = yaml.safe_load(open(sys.argv[1])) or {}
+for key in sys.argv[2].split("."):
+    value = value.get(key) if isinstance(value, dict) else None
+print("" if value is None else value)
+PY
+}
+
+mimosa_prefix=$(ros2 pkg prefix mimosa 2>/dev/null || true)
+HARDWARE_PARAMS="$mimosa_prefix/share/mimosa/config/$PROFILE/hardware_params.yaml"
+[[ -f "$HARDWARE_PARAMS" ]] || die "hardware_params.yaml not found for profile '$PROFILE': $HARDWARE_PARAMS"
+IMU_TOPIC=$(hardware_param imu.topic) || die "could not read imu.topic from $HARDWARE_PARAMS"
+[[ -n "$IMU_TOPIC" ]] || die "imu.topic is empty in $HARDWARE_PARAMS"
+
 launch_cmd=(
   ros2 launch mimosa mimosa.launch.py
   "profile:=$PROFILE"
   "viz:=$VIZ"
   "rviz_gpu:=$RVIZ_GPU"
+  "imu_error:=$IMU_ERROR_MODEL"
+  "imu_error_profile:=$IMU_ERROR_PROFILE"
   use_sim_time:=true
 )
 if [[ -n "$CONFIG_OVERRIDE" ]]; then
@@ -198,7 +232,7 @@ if [[ -n "$CONFIG_OVERRIDE" ]]; then
 fi
 launch_cmd+=("${EXTRA_LAUNCH_ARGS[@]}")
 
-echo "Starting MIMOSA (profile=$PROFILE, viz=$VIZ)..."
+echo "Starting MIMOSA (profile=$PROFILE, imu_error_profile=$IMU_ERROR_PROFILE, viz=$VIZ)..."
 setsid "${launch_cmd[@]}" &
 LAUNCH_PID=$!
 sleep "$STARTUP_DELAY"
@@ -237,7 +271,7 @@ LAUNCH_PID=
 ((play_status == 0)) || die "bag playback failed with exit status $play_status"
 [[ -e "$OUTPUT_BAG/metadata.yaml" ]] || die "recording did not produce $OUTPUT_BAG/metadata.yaml"
 
-report_cmd=(ros2 run mimosa factor_graph_state_report.py "$OUTPUT_BAG")
+report_cmd=(ros2 run mimosa factor_graph_state_report.py "$OUTPUT_BAG" --profile "$PROFILE" --raw-imu-topic "$IMU_TOPIC")
 if [[ -n "$REPORT_OUTPUT" ]]; then
   report_cmd+=(--output "$REPORT_OUTPUT")
 fi
@@ -245,6 +279,12 @@ report_cmd+=("${EXTRA_REPORT_ARGS[@]}")
 
 echo "Generating factor-graph state report..."
 "${report_cmd[@]}"
+imu_report_cmd=(ros2 run mimosa plot_imu_report.py "$OUTPUT_BAG" --topic "$IMU_TOPIC"
+  --output "${IMU_REPORT_OUTPUT:-$OUTPUT_BAG/imu_report.html}")
+imu_report_cmd+=("${EXTRA_IMU_REPORT_ARGS[@]}")
+
+echo "Generating IMU report (topic=$IMU_TOPIC)..."
+"${imu_report_cmd[@]}"
 echo "Completed recording and report for: $OUTPUT_BAG"
 
 trap - EXIT INT TERM

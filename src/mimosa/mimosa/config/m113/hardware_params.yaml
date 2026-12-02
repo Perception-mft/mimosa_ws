@@ -6,10 +6,17 @@ platform:
   size: [3.0, 6.0, 5.0]
 
 imu:
+<<<<<<< HEAD
   topic: /awsim/sensing/imu/data
 
 lidar:
   topic: /awsim/sensing/lidar/Front/pointcloud_raw
+=======
+  topic: /sensing/imu/imu_error
+
+lidar:
+  topic: /sensing/lidar/Front/pointcloud_raw
+>>>>>>> 09d3088be9315bef257b6ffd4655da10d53247d8
   # Body-to-sensor pose: [x, y, z, qx, qy, qz, qw].
   T_B_S: [1.44, 0.0, 1.2, 0.0, 0.0, 0.0, 1.0]
   T_B_OdometryLoggerFrame: [1.44, 0.0, 1.28, 0.0, 0.0, 0.0, 1.0]

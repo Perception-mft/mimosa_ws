@@ -87,6 +87,14 @@ def _launch(context):
         or configured_topic
         for sensor, configured_topic in zip(sensor_names, configured_topics)
     ]
+
+    # The IMU error node's input/output topics are set only here (launch
+    # arguments), not read from the params files. MIMOSA consumes its output.
+    use_imu_error = profile == "m113" and LaunchConfiguration("imu_error").perform(context).lower() == "true"
+    imu_error_input_topic = LaunchConfiguration("imu_error_input_topic").perform(context)
+    imu_error_output_topic = LaunchConfiguration("imu_error_output_topic").perform(context)
+    if use_imu_error:
+        inputs[0] = imu_error_output_topic
     internal = [
         "imu/manager/imu_in", "lidar/manager/lidar_in",
         "radar/manager/radar_in", "odometry/manager/odometry_in",
@@ -104,7 +112,22 @@ def _launch(context):
             "__VK_LAYER_NV_optimus": "NVIDIA_only",
         }
 
-    return [
+    nodes = []
+    if use_imu_error:
+        nodes.append(
+            Node(
+                package="imu_error", executable="imu_error", name="imu_error",
+                output="screen",
+                parameters=[{
+                    "input_topic": imu_error_input_topic,
+                    "output_topic": imu_error_output_topic,
+                    "error_profile": LaunchConfiguration("imu_error_profile"),
+                    "use_sim_time": params["use_sim_time"],
+                }],
+            )
+        )
+
+    nodes.extend([
         Node(
             package="mimosa", executable="mimosa_node", name="mimosa_node",
             namespace="mimosa_node", output="screen", parameters=[params],
@@ -125,12 +148,13 @@ def _launch(context):
             additional_env=rviz_env,
             condition=IfCondition(LaunchConfiguration("viz")), output="screen",
         ),
-    ]
+    ])
+    return nodes
 
 
 def generate_launch_description():
     return LaunchDescription([
-        DeclareLaunchArgument("profile", default_value="hornbill"),
+        DeclareLaunchArgument("profile", default_value="m113"),
         DeclareLaunchArgument("viz", default_value="true"),
         DeclareLaunchArgument("rviz_gpu", default_value="true"),
         DeclareLaunchArgument("use_sim_time", default_value="false"),
@@ -143,6 +167,10 @@ def generate_launch_description():
             ),
         ),
         DeclareLaunchArgument("config_override", default_value=""),
+        DeclareLaunchArgument("imu_error", default_value="true"),
+        DeclareLaunchArgument("imu_error_profile", default_value="MS3025"),
+        DeclareLaunchArgument("imu_error_input_topic", default_value="/sensing/imu/imu_raw"),
+        DeclareLaunchArgument("imu_error_output_topic", default_value="/sensing/imu/imu_error"),
         DeclareLaunchArgument("imu_topic", default_value=""),
         DeclareLaunchArgument("lidar_topic", default_value=""),
         DeclareLaunchArgument("radar_topic", default_value=""),
