@@ -93,7 +93,10 @@ void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
       throw std::runtime_error("Unsupported point type");
   }
 
-  graph_manager_->getStateUpto(header_ts_, prev_state_);
+  if (!graph_manager_->getStateUpto(header_ts_, prev_state_)) {
+    logger_->warn("No graph state available for scan at ts: {}. Skipping this scan", header_ts_);
+    return;
+  }
 
   logger_->debug("Declaring (ts: {})", corrected_ts_);
   Stopwatch sw_declare;

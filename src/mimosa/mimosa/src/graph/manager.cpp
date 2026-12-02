@@ -561,16 +561,17 @@ void Manager::getCurrentState(State & state)
   state = state_;
 }
 
-void Manager::getStateUpto(const double ts, State & state)
+bool Manager::getStateUpto(const double ts, State & state)
 {
   logger_->trace("Waiting to lock in getStateUpto for ts: {}", ts);
   std::lock_guard<std::mutex> lock(graph_mutex_);
   logger_->trace("Locked in getStateUpto");
-  getStateUptoNoLock(ts, state);
+  const bool ok = getStateUptoNoLock(ts, state);
   logger_->trace("unlocked in getStateUpto");
+  return ok;
 }
 
-void Manager::getStateUptoNoLock(const double ts, State & state)
+bool Manager::getStateUptoNoLock(const double ts, State & state)
 {
   logger_->trace("Getting state up to ts: {}", ts);
   if (ts_key_map_.empty()) {
@@ -578,7 +579,7 @@ void Manager::getStateUptoNoLock(const double ts, State & state)
     if (initialized_) {
       logger_->error("ts_key_map_ is empty and initialized_ is true. This should not never happen");
     }
-    return;
+    return true;  // Nothing to look up yet; the caller proceeds to declare (initialize)
   }
 
   auto it = ts_key_map_.upper_bound(ts);
@@ -587,10 +588,12 @@ void Manager::getStateUptoNoLock(const double ts, State & state)
 
     // If the difference between the timestamps is small, we can just warn and use the new state
     if (std::abs(ts - ts_key_map_.begin()->first) > 4e-3) {  // 4ms
-      logCriticalException<std::runtime_error>(
-        logger_, fmt::format(
-                   "No state available up to ts: {} the only ts in there is {} . Size of map: {}",
-                   ts, ts_key_map_.begin()->first, ts_key_map_.size()));
+      // Not fatal: e.g. a lidar scan that started before the graph was initialized. The caller
+      // decides what to do (usually skip the measurement).
+      logger_->warn(
+        "No state available up to ts: {} the only ts in there is {} . Size of map: {}", ts,
+        ts_key_map_.begin()->first, ts_key_map_.size());
+      return false;
     } else {
       logger_->warn(
         "Timestamp is older than all states ever, but within 4ms of the first state. Using the "
@@ -609,7 +612,7 @@ void Manager::getStateUptoNoLock(const double ts, State & state)
       "The requested state at ts: {} with key: {} has been removed from the smoother. Failing "
       "silently assuming that the caller can handle this.",
       it->first, gdkf(it->second));
-    return;
+    return true;
   }
 #endif
 
@@ -622,6 +625,7 @@ void Manager::getStateUptoNoLock(const double ts, State & state)
       smoother_->calculateEstimate<V3D>(V(key))),
     smoother_->calculateEstimate<gtsam::imuBias::ConstantBias>(B(key)),
     smoother_->calculateEstimate<gtsam::Unit3>(G(0)));
+  return true;
 }
 
 void Manager::define(

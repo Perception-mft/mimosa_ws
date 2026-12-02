@@ -28,7 +28,7 @@ DEFAULT_LIDAR_TOPIC = "/debug/lidar/state"
 DEFAULT_GPS_TOPIC = "/sensing/gnss/nav_sat_fix"
 DEFAULT_ODOMETRY_TOPIC = "/mimosa_node/graph/odometry"
 DEFAULT_AWSIM_TOPIC = "/awsim/gt/odometry"
-M113_CONFIG_RELATIVE_PATH = Path("config/m113/params.yaml")
+M113_CONFIG_RELATIVE_PATH = Path("config/m113/mimosa_params.yaml")
 PLOT_MARKER_SIZE = 3
 PLOT_LINE_WIDTH = 0.5
 
