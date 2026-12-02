@@ -271,7 +271,7 @@ LAUNCH_PID=
 ((play_status == 0)) || die "bag playback failed with exit status $play_status"
 [[ -e "$OUTPUT_BAG/metadata.yaml" ]] || die "recording did not produce $OUTPUT_BAG/metadata.yaml"
 
-report_cmd=(ros2 run mimosa factor_graph_state_report.py "$OUTPUT_BAG" --raw-imu-topic "$IMU_TOPIC")
+report_cmd=(ros2 run mimosa factor_graph_state_report.py "$OUTPUT_BAG" --profile "$PROFILE" --raw-imu-topic "$IMU_TOPIC")
 if [[ -n "$REPORT_OUTPUT" ]]; then
   report_cmd+=(--output "$REPORT_OUTPUT")
 fi
