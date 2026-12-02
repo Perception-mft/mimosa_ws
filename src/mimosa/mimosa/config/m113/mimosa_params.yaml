@@ -21,20 +21,12 @@ imu:
     initial_yaw: simulation #configuration use initial_yaw_deg, or simulation to use the yaw from the simulation. If using simulation, then the initial yaw will be set to the yaw of the first IMU message received.
     initial_yaw_deg: 0.0
   preintegration:
-<<<<<<< HEAD
     acc_noise_density: 0.13886655606357616 # 0.013886655606357616  # [ m / s^2 / sqrt(Hz) ]   ( accel "white noise" ) # Vectornav VN-100 0.0013886655606357616
     acc_bias_random_walk: 8.538212723310593e-05 # [ m / s^3 / sqrt(Hz) ].  ( accel bias diffusion ) # Vectornav VN-100 8.538212723310593e-05
     gyro_noise_density: 5.4380545102010436e-03 # 5.4380545102010436e-04 # [ rad / s / sqrt(Hz) ]   ( gyro "white noise" ) # Vectornav VN-100 5.4380545102010436e-05
     gyro_bias_random_walk: 1.6587925152480572e-06 # [ rad / s^2 / sqrt(Hz) ] ( gyro bias diffusion ) # Vectornav VN-100 1.6587925152480572e-06
     # Must be positive: zero makes the preintegrated IMU covariance singular.
     integration_sigma: 0.0001
-=======
-    acc_noise_density: 2.6666666666666666e-03 # [m/s^2/sqrt(Hz)] 0.16 / 60
-    acc_bias_random_walk: 5.96284793999944e-03 # [m/s^3/sqrt(Hz)] 0.04 * sqrt(2 / 90)
-    gyro_noise_density: 2.908882086657216e-06 # [rad/s/sqrt(Hz)] 0.01 deg/min
-    gyro_bias_random_walk: 2.6017832337187877e-04 # [rad/s^2/sqrt(Hz)] 360 deg/h * sqrt(2 / 90)
-    integration_sigma: 1.0e-4 # Numerical uncertainty from integrating position from velocity
->>>>>>> 09d3088be9315bef257b6ffd4655da10d53247d8
     use_2nd_order_coriolis: false
     use_estimated_gravity: false
     gravity: [0.0, 0.0, -9.81000062] # [m/s^2] Gravity vector in the navigation frame
