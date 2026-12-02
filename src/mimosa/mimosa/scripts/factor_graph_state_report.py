@@ -28,7 +28,7 @@ DEFAULT_LIDAR_TOPIC = "/debug/lidar/state"
 DEFAULT_GPS_TOPIC = "/sensing/gnss/nav_sat_fix"
 DEFAULT_ODOMETRY_TOPIC = "/mimosa_node/graph/odometry"
 DEFAULT_AWSIM_TOPIC = "/awsim/gt/odometry"
-M113_CONFIG_RELATIVE_PATH = Path("config/m113/params.yaml")
+DEFAULT_PROFILE = "m113"
 PLOT_MARKER_SIZE = 3
 PLOT_LINE_WIDTH = 0.5
 
@@ -269,6 +269,11 @@ def parse_args() -> argparse.Namespace:
         "--output",
         type=Path,
         help="Output HTML path (default: factor_graph_report.html inside a bag directory)",
+    )
+    parser.add_argument(
+        "--profile",
+        default=DEFAULT_PROFILE,
+        help="MIMOSA profile whose config files are copied next to the report",
     )
     parser.add_argument("--imu-topic", default=DEFAULT_IMU_TOPIC)
     parser.add_argument(
@@ -2063,23 +2068,25 @@ def default_output_path(bag_path: Path) -> Path:
     return bag_path.with_name(f"{bag_path.stem}_factor_graph_report.html")
 
 
-def find_m113_config() -> Path:
+def find_profile_config(profile: str) -> List[Path]:
     script_path = Path(__file__).resolve()
-    candidates = (
-        script_path.parents[1] / M113_CONFIG_RELATIVE_PATH,
-        script_path.parents[2] / "share/mimosa" / M113_CONFIG_RELATIVE_PATH,
-    )
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    searched = ", ".join(str(candidate) for candidate in candidates)
-    raise FileNotFoundError(f"Could not find the M113 configuration; searched: {searched}")
+    roots = (script_path.parents[1], script_path.parents[2] / "share/mimosa")
+    for root in roots:
+        config_dir = root / "config" / profile
+        files = sorted(config_dir.glob("*.yaml")) if config_dir.is_dir() else []
+        if files:
+            return files
+    searched = ", ".join(str(root / "config" / profile) for root in roots)
+    raise FileNotFoundError(f"Could not find YAML configuration for profile '{profile}'; searched: {searched}")
 
 
-def copy_m113_config(output: Path, config: Path) -> Path:
-    destination = output.parent / "m113.yaml"
-    shutil.copy2(config, destination)
-    return destination
+def copy_profile_config(output: Path, profile: str, configs: List[Path]) -> List[Path]:
+    destinations = []
+    for config in configs:
+        destination = output.parent / f"{profile}_{config.name}"
+        shutil.copy2(config, destination)
+        destinations.append(destination)
+    return destinations
 
 
 def main() -> int:
@@ -2089,7 +2096,7 @@ def main() -> int:
     if args.gps_max_time_difference < 0.0:
         raise SystemExit("--gps-max-time-difference must be non-negative")
     try:
-        m113_config = find_m113_config()
+        profile_config = find_profile_config(args.profile)
     except FileNotFoundError as exc:
         raise SystemExit(str(exc)) from exc
     load_plotly()
@@ -2134,9 +2141,10 @@ def main() -> int:
         args.gps_alignment,
         args.plotlyjs,
     )
-    copied_config = copy_m113_config(output, m113_config)
+    copied_configs = copy_profile_config(output, args.profile, profile_config)
     print(f"Report written to: {output.resolve()}")
-    print(f"M113 configuration copied to: {copied_config.resolve()}")
+    for copied_config in copied_configs:
+        print(f"{args.profile} configuration copied to: {copied_config.resolve()}")
     return 0
 
 

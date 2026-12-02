@@ -14,14 +14,14 @@ from launch_ros.actions import Node
 
 
 PROFILES = {
-    "enwide": ("/ouster/imu", "/ouster/points", "", "", "os_enwide.json"),
-    "euroc": ("/imu0", "", "", "/rovio/odometry", "../os_dummy.json"),
-    "hornbill": ("/vectornav_driver_node/imu/data", "/ouster/points", "/radar/cloud", "", "os_hornbill.json"),
-    "lapwing": ("/vectornav_driver_node/imu/data", "/livox/lidar", "/radar/cloud", "/rovio/odometry", "../os_dummy.json"),
-    "magpie": ("/vectornav_driver_node/imu/data", "/rslidar_points", "/radar/cloud", "", "../os_dummy.json"),
-    "newer_college": ("/os_cloud_node/imu", "/os_cloud_node/points", "", "", "os_newer_college.json"),
-    "parrot": ("/vectornav_driver_node/imu/data", "/lidar_points", "/radar/cloud", "/rovio/odometry", "../os_dummy.json"),
-    "m113": ("/sensing/imu/imu_error", "/sensing/lidar/Front/pointcloud_raw", "/radar/cloud", "", "../os_dummy.json"),
+    "enwide": "os_enwide.json",
+    "euroc": "../os_dummy.json",
+    "hornbill": "os_hornbill.json",
+    "lapwing": "../os_dummy.json",
+    "magpie": "../os_dummy.json",
+    "newer_college": "os_newer_college.json",
+    "parrot": "../os_dummy.json",
+    "m113": "../os_dummy.json",
 }
 
 PROFILE_CONFIGS = {
@@ -63,7 +63,7 @@ def _launch(context):
     with open(os.path.join(share, "model", "m113.urdf"), encoding="utf-8") as stream:
         robot_description = stream.read()
 
-    metadata_path = os.path.normpath(os.path.join(profile_dir, PROFILES[profile][4]))
+    metadata_path = os.path.normpath(os.path.join(profile_dir, PROFILES[profile]))
     with open(metadata_path, encoding="utf-8") as stream:
         params.update(_flatten(json.load(stream), "lidar.sensor"))
 
@@ -80,18 +80,21 @@ def _launch(context):
             params.update(_flatten(yaml.safe_load(stream)))
 
     params["use_sim_time"] = LaunchConfiguration("use_sim_time").perform(context).lower() == "true"
-    defaults = list(PROFILES[profile][:4])
-    use_imu_error = LaunchConfiguration("imu_error").perform(context).lower() == "true"
+    sensor_names = ["imu", "lidar", "radar", "odometry"]
+    configured_topics = [params.pop(f"{sensor}.topic", "") for sensor in sensor_names]
+    inputs = [
+        LaunchConfiguration(f"{sensor}_topic").perform(context)
+        or configured_topic
+        for sensor, configured_topic in zip(sensor_names, configured_topics)
+    ]
+
+    # The IMU error node's input/output topics are set only here (launch
+    # arguments), not read from the params files. MIMOSA consumes its output.
+    use_imu_error = profile == "m113" and LaunchConfiguration("imu_error").perform(context).lower() == "true"
     imu_error_input_topic = LaunchConfiguration("imu_error_input_topic").perform(context)
     imu_error_output_topic = LaunchConfiguration("imu_error_output_topic").perform(context)
-
-
-    inputs = [
-        LaunchConfiguration("imu_topic").perform(context) or defaults[0],
-        LaunchConfiguration("lidar_topic").perform(context) or defaults[1],
-        LaunchConfiguration("radar_topic").perform(context) or defaults[2],
-        LaunchConfiguration("odometry_topic").perform(context) or defaults[3],
-    ]
+    if use_imu_error:
+        inputs[0] = imu_error_output_topic
     internal = [
         "imu/manager/imu_in", "lidar/manager/lidar_in",
         "radar/manager/radar_in", "odometry/manager/odometry_in",
@@ -110,7 +113,7 @@ def _launch(context):
         }
 
     nodes = []
-    if profile == "m113" and use_imu_error:
+    if use_imu_error:
         nodes.append(
             Node(
                 package="imu_error", executable="imu_error", name="imu_error",

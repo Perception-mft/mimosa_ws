@@ -30,7 +30,6 @@ imu:
     use_estimated_gravity: false
     gravity: [0.0, 0.0, -9.81000062] # [m/s^2] Gravity vector in the navigation frame
     gravity_aligned_initialization: true
-    gravity_aligned_initialization: true
 
 graph:
   manager:
@@ -70,7 +69,7 @@ lidar:
   sensor_frame: mimosa_lidar
   manager:
     log_level: warn
-    enabled: false
+    enabled: true
     use_to_init: true
     reliable_qos: true
     initial_skip: 2 # number of initial pointclouds to drop
