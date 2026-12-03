@@ -11,6 +11,8 @@
 #include "mimosa/state.hpp"
 #include "mimosa/stopwatch.hpp"
 #include "mimosa_msgs/msg/graph_manager_debug.hpp"
+#include "uas_msgs/msg/mode.hpp"
+#include "uas_msgs/msg/mode_enum.hpp"
 
 // ROS
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -116,6 +118,9 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr pub_transform_stamped_;
   rclcpp::Publisher<mimosa_msgs::msg::GraphManagerDebug>::SharedPtr pub_debug_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_optimized_path_;
+  // Latched (transient local) system mode: INITIALIZATION until the graph is initialized, then NAVIGATION
+  rclcpp::Publisher<uas_msgs::msg::Mode>::SharedPtr pub_mode_;
+  rclcpp::Clock::SharedPtr clock_;
 
 public:
   Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager);
@@ -175,6 +180,7 @@ private:
   void updateStateToKeyTs(const gtsam::Key key, const double ts);
   void publishStateEstimate(const gtsam::NavState & nav_state, const double ts);
   void publishResults();
+  void publishMode(const uint8_t mode);
   inline gtsam::Key getNextKey() { return internal_key_++; }
   inline void discardCurrentKey() { internal_key_--; }
   inline void resetKey() { internal_key_ = 1; }

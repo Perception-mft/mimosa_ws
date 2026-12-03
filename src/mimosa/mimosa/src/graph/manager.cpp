@@ -43,11 +43,25 @@ Manager::Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager)
   pub_transform_stamped_ = pnh.create_publisher<geometry_msgs::msg::TransformStamped>("graph/transform", 1);
   pub_optimized_path_ = pnh.create_publisher<nav_msgs::msg::Path>("graph/optimized_path", 1);
 
+  // Latched topic: late subscribers immediately receive the last published mode.
+  clock_ = pnh.get_clock();
+  pub_mode_ = pnh.create_publisher<uas_msgs::msg::Mode>(
+    "/mast/navigation/mode", rclcpp::QoS(1).reliable().transient_local());
+  publishMode(uas_msgs::msg::ModeEnum::INITIALIZATION);
+
   imu_manager_->setMeasurementCallback([this](const double ts) { handleImuMeasurement(ts); });
   imu_manager_->setPropagationCallback(
     [this](const double ts, const gtsam::NavState & nav_state, const State & base_state) {
       handleImuPropagation(ts, nav_state, base_state);
     });
+}
+
+void Manager::publishMode(const uint8_t mode)
+{
+  uas_msgs::msg::Mode msg;
+  msg.header.stamp = clock_->now();
+  msg.mode = mode;
+  pub_mode_->publish(msg);
 }
 
 Manager::~Manager()
@@ -193,6 +207,7 @@ Manager::DeclarationResult Manager::declareNoLock(
     // * which would only help in the case of non stationary initialization. Non-stationary initialization is not supported yet.
     initializeGraph(ts, key, T_W_Bk, V3D::Zero(), imu_bias);
     initialized_ = true;
+    publishMode(uas_msgs::msg::ModeEnum::NAVIGATION);
     logger_->info("Graph initialized at ts: {} key: {}", ts, gdkf(key));
     return DeclarationResult::SUCCESS_INITIALIZED;
   }
