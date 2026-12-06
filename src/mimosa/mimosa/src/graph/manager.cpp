@@ -86,8 +86,10 @@ void Manager::reportSensorMessage(const std::string & sensor_type, const double 
   // IMU propagation keeps navigation alive between corrections.
   if (idx == uas_msgs::msg::SensorTypeEnum::IMU && init_finished_) {
     last_nav_update_rx_ = sensor_status_[idx].last_rx;
-    last_update_source_ = static_cast<uint8_t>(idx);
-    last_update_stamp_ = stamp;
+    if (!correction_pending_) {
+      last_update_source_ = static_cast<uint8_t>(idx);
+      last_update_stamp_ = stamp;
+    }
   }
 }
 
@@ -100,9 +102,9 @@ void Manager::reportGraphCorrection(const std::string & sensor_type)
     last_nav_update_rx_ = clock_->now();
     last_update_source_ = static_cast<uint8_t>(idx);
     last_update_stamp_ = sensor_status_[idx].last_stamp;
+    // Held until the next (fixed-rate) status message so the correction is not lost.
+    correction_pending_ = true;
   }
-  // Publish right away so every correction is visible in the status stream, not only at timer ticks.
-  if (pub_status_) publishStatus();
 }
 
 void Manager::publishStatus()
@@ -136,6 +138,7 @@ void Manager::publishStatus()
   fill(sensor_status_[SensorTypeEnum::LIDAR], msg.lidar_status, msg.lidar_last_ts);
   fill(sensor_status_[SensorTypeEnum::RADAR], msg.radar_status, msg.radar_last_ts);
 
+  correction_pending_ = false;
   pub_status_->publish(msg);
 }
 

@@ -144,6 +144,8 @@ private:
   rclcpp::Time last_nav_update_rx_{0, 0, RCL_ROS_TIME};
   uint8_t last_update_source_ = uas_msgs::msg::SensorTypeEnum::IMU;
   double last_update_stamp_ = 0.0;  // stamp of the sensor message behind last_update_source_
+  // A graph correction not yet reported in a status message; IMU propagation must not overwrite it.
+  bool correction_pending_ = false;
   rclcpp::Publisher<uas_msgs::msg::SystemStatus>::SharedPtr pub_status_;
   rclcpp::TimerBase::SharedPtr status_timer_;
 
