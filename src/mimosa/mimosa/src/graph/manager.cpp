@@ -86,6 +86,8 @@ void Manager::reportSensorMessage(const std::string & sensor_type, const double 
   // IMU propagation keeps navigation alive between corrections.
   if (idx == uas_msgs::msg::SensorTypeEnum::IMU && init_finished_) {
     last_nav_update_rx_ = sensor_status_[idx].last_rx;
+    last_update_source_ = static_cast<uint8_t>(idx);
+    last_update_stamp_ = stamp;
   }
 }
 
@@ -93,9 +95,14 @@ void Manager::reportGraphCorrection(const std::string & sensor_type)
 {
   const int idx = sensorIndex(sensor_type);
   if (idx < 0) return;
-  std::lock_guard<std::mutex> lock(status_mutex_);
-  last_nav_update_rx_ = clock_->now();
-  last_update_source_ = static_cast<uint8_t>(idx);
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    last_nav_update_rx_ = clock_->now();
+    last_update_source_ = static_cast<uint8_t>(idx);
+    last_update_stamp_ = sensor_status_[idx].last_stamp;
+  }
+  // Publish right away so every correction is visible in the status stream, not only at timer ticks.
+  if (pub_status_) publishStatus();
 }
 
 void Manager::publishStatus()
@@ -118,6 +125,7 @@ void Manager::publishStatus()
     init_finished_ && (now - last_nav_update_rx_).seconds() < config_.sensor_timeout;
   msg.navigation_status = nav_alive ? ProcessStatusEnum::SUCCESS : ProcessStatusEnum::FAILED;
   msg.navigation_last_update = last_update_source_;
+  msg.navigation_last_update_ts = toStamp(last_update_stamp_);
 
   auto fill = [&](const SensorStatus & s, uint8_t & status, builtin_interfaces::msg::Time & ts) {
     const bool connected = s.received && (now - s.last_rx).seconds() < config_.sensor_timeout;
