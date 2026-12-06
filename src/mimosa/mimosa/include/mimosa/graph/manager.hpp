@@ -143,6 +143,7 @@ private:
   builtin_interfaces::msg::Time init_finish_ts_;
   rclcpp::Time last_nav_update_rx_{0, 0, RCL_ROS_TIME};
   uint8_t last_update_source_ = uas_msgs::msg::SensorTypeEnum::IMU;
+  double last_update_stamp_ = 0.0;  // stamp of the sensor message behind last_update_source_
   rclcpp::Publisher<uas_msgs::msg::SystemStatus>::SharedPtr pub_status_;
   rclcpp::TimerBase::SharedPtr status_timer_;
 
