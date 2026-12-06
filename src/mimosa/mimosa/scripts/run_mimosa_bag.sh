@@ -10,7 +10,7 @@ Usage:
 
 Starts MIMOSA, records all topics to OUTPUT_BAG, and plays all topics from
 INPUT_BAG. When playback ends, the recording is stopped cleanly and
-factor_graph_state_report.py and plot_imu_report.py are run on the new bag.
+mimosa_report.py and plot_imu_report.py are run on the new bag.
 Topic names for the reports are read from the profile's hardware_params.yaml.
 
 Defaults:
@@ -32,7 +32,7 @@ Options:
   --record-delay SEC      Wait after starting the recorder (default: 1)
   --rate RATE             Bag playback rate (default: 1.0)
   --start-offset SEC      Start this many seconds into the input bag (default: 0)
-  --report-output FILE    Report path (default: OUTPUT_BAG/factor_graph_report.html)
+  --report-output FILE    Report path (default: OUTPUT_BAG/mimosa_report.html)
   --launch-arg ARG        Extra launch argument, such as imu_topic:=/imu (repeatable)
   --record-arg ARG        Extra ros2 bag record argument (repeatable)
   --play-arg ARG          Extra ros2 bag play argument (repeatable)
@@ -271,7 +271,7 @@ LAUNCH_PID=
 ((play_status == 0)) || die "bag playback failed with exit status $play_status"
 [[ -e "$OUTPUT_BAG/metadata.yaml" ]] || die "recording did not produce $OUTPUT_BAG/metadata.yaml"
 
-report_cmd=(ros2 run mimosa factor_graph_state_report.py "$OUTPUT_BAG" --profile "$PROFILE" --raw-imu-topic "$IMU_TOPIC")
+report_cmd=(ros2 run mimosa mimosa_report.py "$OUTPUT_BAG" --profile "$PROFILE" --raw-imu-topic "$IMU_TOPIC")
 if [[ -n "$REPORT_OUTPUT" ]]; then
   report_cmd+=(--output "$REPORT_OUTPUT")
 fi

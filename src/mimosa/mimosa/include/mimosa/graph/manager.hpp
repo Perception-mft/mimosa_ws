@@ -11,6 +11,12 @@
 #include "mimosa/state.hpp"
 #include "mimosa/stopwatch.hpp"
 #include "mimosa_msgs/msg/graph_manager_debug.hpp"
+#include "uas_msgs/msg/mode.hpp"
+#include "uas_msgs/msg/mode_enum.hpp"
+#include "uas_msgs/msg/connection_status_enum.hpp"
+#include "uas_msgs/msg/process_status_enum.hpp"
+#include "uas_msgs/msg/sensor_type_enum.hpp"
+#include "uas_msgs/msg/system_status.hpp"
 
 // ROS
 #include <geometry_msgs/msg/transform_stamped.hpp>
@@ -61,6 +67,8 @@ struct ManagerConfig
   std::string logs_directory = "/tmp/";
   std::string log_level = "info";
   float max_measurement_latency = 0.1;  // s
+  float sensor_timeout = 1.0;           // s, no message for this long => sensor DISCONNECTED
+  float status_publish_rate = 2.0;      // Hz, rate of the SystemStatus topic
   SmootherConfig smoother;
 };
 
@@ -116,6 +124,30 @@ private:
   rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr pub_transform_stamped_;
   rclcpp::Publisher<mimosa_msgs::msg::GraphManagerDebug>::SharedPtr pub_debug_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_optimized_path_;
+  // Latched (transient local) system mode: INITIALIZATION until the graph is initialized, then NAVIGATION
+  rclcpp::Publisher<uas_msgs::msg::Mode>::SharedPtr pub_mode_;
+  rclcpp::Clock::SharedPtr clock_;
+
+  // System status (see uas_msgs/SystemStatus). Guarded by status_mutex_, separate from graph_mutex_
+  // so that sensor callbacks never block on graph optimization.
+  struct SensorStatus
+  {
+    bool received = false;
+    rclcpp::Time last_rx{0, 0, RCL_ROS_TIME};  // node clock time of the last message
+    double last_stamp = 0.0;                   // header stamp of the last message
+  };
+  std::mutex status_mutex_;
+  SensorStatus sensor_status_[3];  // indexed by uas_msgs::msg::SensorTypeEnum
+  uint8_t mode_ = uas_msgs::msg::ModeEnum::INITIALIZATION;
+  bool init_finished_ = false;
+  builtin_interfaces::msg::Time init_finish_ts_;
+  rclcpp::Time last_nav_update_rx_{0, 0, RCL_ROS_TIME};
+  uint8_t last_update_source_ = uas_msgs::msg::SensorTypeEnum::IMU;
+  double last_update_stamp_ = 0.0;  // stamp of the sensor message behind last_update_source_
+  // A graph correction not yet reported in a status message; IMU propagation must not overwrite it.
+  bool correction_pending_ = false;
+  rclcpp::Publisher<uas_msgs::msg::SystemStatus>::SharedPtr pub_status_;
+  rclcpp::TimerBase::SharedPtr status_timer_;
 
 public:
   Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager);
@@ -124,6 +156,10 @@ public:
   DeclarationResult declare(
     const double ts, gtsam::Key & key, const bool use_to_init,
     const gtsam::NonlinearFactorGraph & one_step_factors = {});
+  // Status reporting. sensor_type is the manager type: "imu", "lidar" or "radar" (others ignored).
+  void reportSensorMessage(const std::string & sensor_type, const double stamp);
+  // A measurement from this sensor was successfully added to the graph.
+  void reportGraphCorrection(const std::string & sensor_type);
   void getCurrentState(State & state);
   void getStateUpto(const double ts, State & state);
   void define(
@@ -175,6 +211,8 @@ private:
   void updateStateToKeyTs(const gtsam::Key key, const double ts);
   void publishStateEstimate(const gtsam::NavState & nav_state, const double ts);
   void publishResults();
+  void publishMode(const uint8_t mode);
+  void publishStatus();
   inline gtsam::Key getNextKey() { return internal_key_++; }
   inline void discardCurrentKey() { internal_key_--; }
   inline void resetKey() { internal_key_ = 1; }

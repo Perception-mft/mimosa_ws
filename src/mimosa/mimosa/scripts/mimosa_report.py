@@ -12,9 +12,9 @@ import sqlite3
 import subprocess
 import struct
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Dict, List, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -28,7 +28,16 @@ DEFAULT_LIDAR_TOPIC = "/debug/lidar/state"
 DEFAULT_GPS_TOPIC = "/sensing/gnss/nav_sat_fix"
 DEFAULT_ODOMETRY_TOPIC = "/mimosa_node/graph/odometry"
 DEFAULT_AWSIM_TOPIC = "/awsim/gt/odometry"
+MODE_TYPE = "uas_msgs/msg/Mode"
+STATUS_TYPE = "uas_msgs/msg/SystemStatus"
+DEFAULT_MODE_TOPIC = "/mast/navigation/mode"
+DEFAULT_STATUS_TOPIC = "/mast/navigation/status"
 DEFAULT_PROFILE = "m113"
+MODE_NAMES = {0: "INITIALIZATION", 1: "NAVIGATION", 2: "PATH_PLANNING"}
+MODE_COLORS = {0: "#f2c94c", 1: "#56b4e9", 2: "#cc79a7"}
+# SensorTypeEnum index -> (name, plot color); -1 marks samples with no status yet.
+SENSOR_NAMES = ("IMU", "LiDAR", "Radar")
+SENSOR_COLORS = {0: "#1f77b4", 1: "#ff7f0e", 2: "#2ca02c", -1: "#9e9e9e"}
 PLOT_MARKER_SIZE = 3
 PLOT_LINE_WIDTH = 0.5
 
@@ -195,6 +204,28 @@ class ImuSeries:
         return len(self.time)
 
 
+@dataclass
+class ModeSeries:
+    time: np.ndarray
+    mode: np.ndarray
+
+    def __len__(self) -> int:
+        return len(self.time)
+
+
+@dataclass
+class StatusSeries:
+    time: np.ndarray
+    mode: np.ndarray
+    navigation_last_update: np.ndarray
+    navigation_last_update_ts: np.ndarray  # absolute seconds, NaN if unset
+    sensor_connected: np.ndarray  # (N, 3): IMU, LiDAR, Radar
+    sensor_last_time: np.ndarray  # (N, 3): absolute seconds, NaN if never received
+
+    def __len__(self) -> int:
+        return len(self.time)
+
+
 class CdrReader:
     """Minimal CDR decoder for the message types used by this report."""
 
@@ -268,7 +299,7 @@ def parse_args() -> argparse.Namespace:
         "-o",
         "--output",
         type=Path,
-        help="Output HTML path (default: factor_graph_report.html inside a bag directory)",
+        help="Output HTML path (default: mimosa_report.html inside a bag directory)",
     )
     parser.add_argument(
         "--profile",
@@ -285,6 +316,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gps-topic", default=DEFAULT_GPS_TOPIC)
     parser.add_argument("--odometry-topic", default=DEFAULT_ODOMETRY_TOPIC)
     parser.add_argument("--awsim-topic", default=DEFAULT_AWSIM_TOPIC)
+    parser.add_argument("--mode-topic", default=DEFAULT_MODE_TOPIC)
+    parser.add_argument("--status-topic", default=DEFAULT_STATUS_TOPIC)
     parser.add_argument(
         "--max-time-difference",
         type=float,
@@ -403,6 +436,140 @@ def decode_odometry(payload: bytes, bag_timestamp_ns: int) -> DecodedPose:
         else float(seconds) + float(nanoseconds) * 1e-9
     )
     return DecodedPose(timestamp, position, quaternion)
+
+
+def _header_timestamp(reader: "CdrReader", bag_timestamp_ns: int) -> float:
+    seconds = reader.int32()
+    nanoseconds = reader.uint32()
+    reader.string()  # header.frame_id
+    if seconds == 0 and nanoseconds == 0:
+        return bag_timestamp_ns * 1e-9
+    return float(seconds) + float(nanoseconds) * 1e-9
+
+
+def _stamp_or_nan(reader: "CdrReader") -> float:
+    """Header stamp, or NaN if unstamped (node clock not yet running on /clock).
+
+    The bag recording time is NOT a valid substitute for these topics: with sim time it
+    is on a different clock than the data and would stretch the time axis.
+    """
+    seconds = reader.int32()
+    nanoseconds = reader.uint32()
+    reader.string()  # header.frame_id
+    if seconds == 0 and nanoseconds == 0:
+        return float("nan")
+    return float(seconds) + float(nanoseconds) * 1e-9
+
+
+def decode_mode(payload: bytes, bag_timestamp_ns: int) -> Tuple[float, int]:
+    reader = CdrReader(payload)
+    timestamp = _stamp_or_nan(reader)
+    return timestamp, reader.uint8()
+
+
+def decode_status(payload: bytes, bag_timestamp_ns: int) -> dict:
+    reader = CdrReader(payload)
+    timestamp = _stamp_or_nan(reader)
+
+    def read_time() -> float:
+        seconds = reader.int32()
+        nanoseconds = reader.uint32()
+        if seconds == 0 and nanoseconds == 0:
+            return float("nan")
+        return float(seconds) + float(nanoseconds) * 1e-9
+
+    mode = reader.uint8()
+    reader.uint8()  # initialization_status
+    read_time()  # initialization_finish_ts
+    reader.uint8()  # navigation_status
+    navigation_last_update = reader.uint8()
+    navigation_last_update_ts = read_time()
+    reader.uint8()  # path_planning_status
+    connected = []
+    last_time = []
+    for _ in range(3):  # imu, lidar, radar
+        connected.append(reader.uint8() == 1)  # ConnectionStatusEnum.CONNECTED
+        last_time.append(read_time())
+    return {
+        "time": timestamp,
+        "mode": mode,
+        "navigation_last_update": navigation_last_update,
+        "navigation_last_update_ts": navigation_last_update_ts,
+        "connected": connected,
+        "last_time": last_time,
+    }
+
+
+def records_to_mode_series(
+    records: List[Tuple[float, int]], first_valid_time: float = float("nan")
+) -> ModeSeries:
+    # Unstamped samples (NaN) are placed at the first valid timestamp so they stay visible.
+    records = [(first_valid_time if math.isnan(t) else t, m) for t, m in records]
+    records = [item for item in records if not math.isnan(item[0])]
+    records.sort(key=lambda item: item[0])
+    return ModeSeries(
+        np.asarray([item[0] for item in records], dtype=float),
+        np.asarray([item[1] for item in records], dtype=int),
+    )
+
+
+def records_to_status_series(records: List[dict]) -> StatusSeries:
+    records = [item for item in records if not math.isnan(item["time"])]
+    records.sort(key=lambda item: item["time"])
+    n = len(records)
+    return StatusSeries(
+        time=np.asarray([item["time"] for item in records], dtype=float),
+        mode=np.asarray([item["mode"] for item in records], dtype=int),
+        navigation_last_update=np.asarray(
+            [item["navigation_last_update"] for item in records], dtype=int
+        ),
+        navigation_last_update_ts=np.asarray(
+            [item["navigation_last_update_ts"] for item in records], dtype=float
+        ),
+        sensor_connected=np.asarray([item["connected"] for item in records], dtype=bool).reshape(n, 3),
+        sensor_last_time=np.asarray([item["last_time"] for item in records], dtype=float).reshape(n, 3),
+    )
+
+
+def status_clock_offset(status: StatusSeries) -> float:
+    """Seconds by which the status/mode header stamps (node clock) lead the sensor stamps.
+
+    Each status message carries the stamp of the latest IMU/LiDAR/radar message it saw, so
+    header.stamp - sensor_last_ts measures the offset between the node clock and the data
+    clock (plus a small processing latency). Returns 0 if it cannot be measured.
+    """
+    if len(status) == 0:
+        return 0.0
+    difference = status.time[:, None] - status.sensor_last_time
+    difference = difference[np.isfinite(difference)]
+    return float(np.median(difference)) if len(difference) else 0.0
+
+
+def update_source_per_sample(sample_time: np.ndarray, status: StatusSeries) -> np.ndarray:
+    """Sensor index (0 IMU, 1 LiDAR, 2 Radar, -1 unknown) behind each navigation sample.
+
+    The status topic reports the source (navigation_last_update) and the stamp of its sensor
+    message (navigation_last_update_ts) on every graph correction. A sample whose stamp equals
+    the stamp of a LiDAR/radar correction is attributed to that sensor; every other sample is
+    IMU propagation. Samples before the first status message are unknown (-1).
+    """
+    sources = np.full(len(sample_time), -1, dtype=int)
+    if len(status) == 0 or len(sample_time) == 0:
+        return sources
+    sources[sample_time >= status.time[0]] = 0  # IMU propagation by default
+    for sensor in (1, 2):  # LiDAR, radar graph corrections
+        selected = (status.navigation_last_update == sensor) & ~np.isnan(
+            status.navigation_last_update_ts
+        )
+        stamps = np.unique(status.navigation_last_update_ts[selected])
+        if len(stamps) == 0:
+            continue
+        index = np.searchsorted(stamps, sample_time)
+        below = stamps[np.clip(index - 1, 0, len(stamps) - 1)]
+        above = stamps[np.clip(index, 0, len(stamps) - 1)]
+        nearest = np.minimum(np.abs(sample_time - below), np.abs(sample_time - above))
+        sources[nearest < 1.0e-6] = sensor
+    return sources
 
 
 def decode_imu(payload: bytes, bag_timestamp_ns: int) -> DecodedImu:
@@ -677,7 +844,11 @@ def read_bag(
     gps_topic: str,
     odometry_topic: str,
     awsim_topic: str,
-) -> Tuple[Dict[str, StateSeries], ImuSeries, GpsSeries, PoseSeries, PoseSeries]:
+    mode_topic: str,
+    status_topic: str,
+) -> Tuple[
+    Dict[str, StateSeries], ImuSeries, GpsSeries, PoseSeries, PoseSeries, ModeSeries, StatusSeries
+]:
     decoders = {
         imu_topic: decode_state,
         raw_imu_topic: decode_imu,
@@ -685,6 +856,8 @@ def read_bag(
         gps_topic: decode_gps,
         odometry_topic: decode_odometry,
         awsim_topic: decode_odometry,
+        mode_topic: decode_mode,
+        status_topic: decode_status,
     }
     storage_id, storage_files = bag_storage_paths(bag_path)
     if storage_id == "sqlite3":
@@ -707,6 +880,8 @@ def read_bag(
         gps_topic: GPS_TYPE,
         odometry_topic: ODOMETRY_TYPE,
         awsim_topic: ODOMETRY_TYPE,
+        mode_topic: MODE_TYPE,
+        status_topic: STATUS_TYPE,
     }
     wrong_types = [
         f"{topic}: expected {expected_types[topic]}, found {discovered_types[topic]}"
@@ -716,6 +891,11 @@ def read_bag(
     ]
     if wrong_types:
         raise RuntimeError("Unexpected topic type(s): " + ", ".join(wrong_types))
+
+    valid_times = [
+        item["time"] for item in records[status_topic] if not math.isnan(item["time"])
+    ] + [t for t, _ in records[mode_topic] if not math.isnan(t)]
+    first_valid_time = min(valid_times) if valid_times else float("nan")
 
     states = {
         imu_topic: records_to_series(records[imu_topic]),
@@ -727,6 +907,8 @@ def read_bag(
         records_to_gps_series(records[gps_topic]),
         records_to_pose_series(records[odometry_topic]),
         records_to_pose_series(records[awsim_topic]),
+        records_to_mode_series(records[mode_topic], first_valid_time),
+        records_to_status_series(records[status_topic]),
     )
 
 
@@ -797,6 +979,21 @@ def add_sample_markers(figure: go.Figure) -> None:
     figure.update_yaxes(exponentformat="power")
 
 
+def output_marker_kwargs(
+    output_sources: Optional[np.ndarray],
+) -> dict:
+    """Per-sample marker colors/hover text for the Mimosa output trace."""
+    if output_sources is None or len(output_sources) == 0:
+        return {}
+    return {
+        "marker": {"color": [SENSOR_COLORS[int(value)] for value in output_sources]},
+        "customdata": [
+            SENSOR_NAMES[int(value)] if value >= 0 else "unknown" for value in output_sources
+        ],
+        "hovertemplate": "%{y:.4g} (update: %{customdata})<extra>%{fullData.name}</extra>",
+    }
+
+
 def gps_component_figure(
     component: int,
     raw_imu_time: np.ndarray,
@@ -827,6 +1024,10 @@ def gps_component_figure(
     imu_cumulative_gt_error: np.ndarray,
     lidar_cumulative_gt_error_time: np.ndarray,
     lidar_cumulative_gt_error: np.ndarray,
+    output_sources: Optional[np.ndarray] = None,
+    output_error_sources: Optional[np.ndarray] = None,
+    output_gt_error_sources: Optional[np.ndarray] = None,
+    mode_spans: Optional[List[Tuple[float, float, int]]] = None,
 ) -> go.Figure:
     axis = ("x", "y", "z")[component]
     figure = make_subplots(
@@ -836,64 +1037,6 @@ def gps_component_figure(
         row_heights=[0.68, 0.32],
         vertical_spacing=0.1,
         subplot_titles=(f"Position {axis}", f"Position {axis} errors"),
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=raw_imu_time,
-            y=raw_imu_position[:, component],
-            name="Raw IMU integration",
-            mode="lines",
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=imu_time,
-            y=imu_position[:, component],
-            name="IMU",
-            mode="lines",
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=lidar_time,
-            y=lidar_position[:, component],
-            name="LiDAR",
-            mode="lines+markers",
-            marker={"size": 4},
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=imu_time,
-            y=imu_cumulative_position[:, component],
-            name="IMU pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dash"},
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=lidar_time,
-            y=lidar_cumulative_position[:, component],
-            name="LiDAR pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dash"},
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
     )
     figure.add_trace(
         go.Scattergl(
@@ -925,30 +1068,9 @@ def gps_component_figure(
             name="Mimosa output",
             mode="lines",
             line={"width": 3},
+            **output_marker_kwargs(output_sources),
         ),
         row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=imu_error_time,
-            y=imu_error[:, component],
-            name="IMU - GPS",
-            mode="lines",
-            visible="legendonly",
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=lidar_error_time,
-            y=lidar_error[:, component],
-            name="LiDAR - GPS",
-            mode="lines",
-            visible="legendonly",
-        ),
-        row=2,
         col=1,
     )
     figure.add_trace(
@@ -959,6 +1081,7 @@ def gps_component_figure(
             mode="lines",
             line={"width": 3},
             visible="legendonly",
+            **output_marker_kwargs(output_error_sources),
         ),
         row=2,
         col=1,
@@ -970,42 +1093,7 @@ def gps_component_figure(
             name="AWSIM GT - Mimosa output",
             mode="lines",
             line={"width": 3},
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=cumulative_error_time,
-            y=cumulative_error[:, component],
-            name="LiDAR - IMU pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dash"},
-            visible="legendonly",
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=imu_cumulative_gt_error_time,
-            y=imu_cumulative_gt_error[:, component],
-            name="AWSIM GT - IMU pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dot"},
-            visible="legendonly",
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=lidar_cumulative_gt_error_time,
-            y=lidar_cumulative_gt_error[:, component],
-            name="AWSIM GT - LiDAR pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dot"},
-            visible="legendonly",
+            **output_marker_kwargs(output_gt_error_sources),
         ),
         row=2,
         col=1,
@@ -1035,6 +1123,8 @@ def gps_component_figure(
             "yanchor": "top",
         },
     )
+    add_update_source_legend(figure, output_sources)
+    add_mode_background(figure, mode_spans)
     add_sample_markers(figure)
     return figure
 
@@ -1066,6 +1156,10 @@ def orientation_component_figure(
     imu_cumulative_gt_orientation_error: np.ndarray,
     lidar_cumulative_gt_error_time: np.ndarray,
     lidar_cumulative_gt_orientation_error: np.ndarray,
+    output_sources: Optional[np.ndarray] = None,
+    output_error_sources: Optional[np.ndarray] = None,
+    output_gt_error_sources: Optional[np.ndarray] = None,
+    mode_spans: Optional[List[Tuple[float, float, int]]] = None,
 ) -> go.Figure:
     angle = ("Roll", "Pitch", "Yaw")[component]
     figure = make_subplots(
@@ -1078,80 +1172,12 @@ def orientation_component_figure(
     )
     figure.add_trace(
         go.Scattergl(
-            x=raw_imu_time,
-            y=raw_imu_integrated_orientation[:, component],
-            name="Raw IMU integration",
-            mode="lines",
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=raw_imu_time,
-            y=raw_imu_message_orientation[:, component],
-            name="Raw IMU message orientation",
-            mode="lines",
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=imu_time,
-            y=imu_orientation[:, component],
-            name="IMU",
-            mode="lines",
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=lidar_time,
-            y=lidar_orientation[:, component],
-            name="LiDAR",
-            mode="lines+markers",
-            marker={"size": 4},
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=imu_time,
-            y=imu_cumulative_orientation[:, component],
-            name="IMU pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dash"},
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=lidar_time,
-            y=lidar_cumulative_orientation[:, component],
-            name="LiDAR pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dash"},
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
             x=output_time,
             y=output_orientation[:, component],
             name="Mimosa output",
             mode="lines",
             line={"width": 3},
+            **output_marker_kwargs(output_sources),
         ),
         row=1,
         col=1,
@@ -1169,70 +1195,12 @@ def orientation_component_figure(
     )
     figure.add_trace(
         go.Scattergl(
-            x=lidar_error_time,
-            y=lidar_orientation_error[:, component],
-            name="LiDAR - IMU",
-            mode="lines",
-            visible="legendonly",
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=output_error_time,
-            y=output_orientation_error[:, component],
-            name="Mimosa output - IMU",
-            mode="lines",
-            line={"width": 3},
-            visible="legendonly",
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
             x=output_gt_error_time,
             y=output_gt_orientation_error[:, component],
             name="AWSIM GT - Mimosa output",
             mode="lines",
             line={"width": 3},
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=cumulative_error_time,
-            y=cumulative_orientation_error[:, component],
-            name="LiDAR - IMU pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dash"},
-            visible="legendonly",
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=imu_cumulative_gt_error_time,
-            y=imu_cumulative_gt_orientation_error[:, component],
-            name="AWSIM GT - IMU pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dot"},
-            visible="legendonly",
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=lidar_cumulative_gt_error_time,
-            y=lidar_cumulative_gt_orientation_error[:, component],
-            name="AWSIM GT - LiDAR pose_delta cumsum",
-            mode="lines",
-            line={"dash": "dot"},
-            visible="legendonly",
+            **output_marker_kwargs(output_gt_error_sources),
         ),
         row=2,
         col=1,
@@ -1262,6 +1230,8 @@ def orientation_component_figure(
             "yanchor": "top",
         },
     )
+    add_update_source_legend(figure, output_sources)
+    add_mode_background(figure, mode_spans)
     add_sample_markers(figure)
     return figure
 
@@ -1295,6 +1265,150 @@ def imu_measurement_figure(
     return figure
 
 
+def sensor_connection_figure(status_time: np.ndarray, sensor_connected: np.ndarray) -> go.Figure:
+    figure = go.Figure()
+    for index, name in enumerate(SENSOR_NAMES):
+        color = SENSOR_COLORS[index]
+        figure.add_trace(
+            go.Scattergl(
+                x=status_time,
+                y=sensor_connected[:, index].astype(int),
+                name=name,
+                line={"color": color, "shape": "hv"},
+                marker={"color": color},
+            )
+        )
+    figure.update_layout(
+        title="Sensor connection (/mast/navigation/status)",
+        height=400,
+        hovermode="x unified",
+        template="plotly_white",
+        legend={"orientation": "h"},
+        xaxis_title="Status time from first sample [s]",
+        yaxis={
+            "tickvals": [0, 1],
+            "ticktext": ["DISCONNECTED", "CONNECTED"],
+            "range": [-0.2, 1.2],
+        },
+    )
+    add_sample_markers(figure)
+    return figure
+
+
+def add_update_source_legend(figure: go.Figure, output_sources: Optional[np.ndarray]) -> None:
+    """Legend entries explaining the per-sample marker colors of the Mimosa traces."""
+    if output_sources is None or len(output_sources) == 0:
+        return
+    present = {int(value) for value in output_sources}
+    for index, name in enumerate(SENSOR_NAMES):
+        figure.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                marker={"color": SENSOR_COLORS[index], "size": 8},
+                name=f"{name} update",
+                legendgroup="update_source",
+                legendgrouptitle={"text": "Sample color = update source"},
+            ),
+            row=1,
+            col=1,
+        )
+    if -1 in present:
+        figure.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                marker={"color": SENSOR_COLORS[-1], "size": 8},
+                name="Unknown",
+                legendgroup="update_source",
+            ),
+            row=1,
+            col=1,
+        )
+
+
+def update_source_figure(output_time: np.ndarray, output_sources: np.ndarray) -> go.Figure:
+    """Which sensor produced each Mimosa output sample (one y level per sensor)."""
+    figure = go.Figure()
+    for index, name in enumerate(SENSOR_NAMES):
+        selected = output_sources == index
+        figure.add_trace(
+            go.Scattergl(
+                x=output_time[selected],
+                y=np.full(int(selected.sum()), index),
+                name=f"{name} ({int(selected.sum())})",
+                mode="markers",
+                marker={"color": SENSOR_COLORS[index], "size": 5},
+            )
+        )
+    figure.update_layout(
+        title="Sensor behind each Mimosa output sample",
+        height=400,
+        hovermode="closest",
+        template="plotly_white",
+        legend={"orientation": "h"},
+        xaxis_title="Time from first sample [s]",
+        yaxis={
+            "tickvals": list(range(len(SENSOR_NAMES))),
+            "ticktext": list(SENSOR_NAMES),
+            "range": [-0.5, len(SENSOR_NAMES) - 0.5],
+        },
+    )
+    return figure
+
+
+def mode_segments(
+    mode_time: np.ndarray, mode: np.ndarray, end_time: float
+) -> List[Tuple[float, float, int]]:
+    """(start, end, mode) spans; each mode lasts until the next change (or end_time)."""
+    segments = []
+    for index in range(len(mode_time)):
+        end = mode_time[index + 1] if index + 1 < len(mode_time) else end_time
+        if end > mode_time[index]:
+            segments.append((float(mode_time[index]), float(end), int(mode[index])))
+    return segments
+
+
+def add_mode_background(
+    figure: go.Figure, segments: Optional[List[Tuple[float, float, int]]]
+) -> None:
+    """Shade every subplot by the navigation mode and add one legend entry per mode."""
+    if not segments:
+        return
+    for start, end, value in segments:
+        figure.add_vrect(
+            x0=start,
+            x1=end,
+            fillcolor=MODE_COLORS.get(value, "#cccccc"),
+            opacity=0.15,
+            layer="below",
+            line_width=0,
+            row="all",
+            col="all",
+        )
+    for value in sorted({value for _, _, value in segments}):
+        figure.add_trace(
+            go.Scatter(
+                x=[None],
+                y=[None],
+                mode="markers",
+                marker={
+                    "symbol": "square",
+                    "size": 12,
+                    "color": MODE_COLORS.get(value, "#cccccc"),
+                    "opacity": 0.5,
+                },
+                name=MODE_NAMES.get(value, str(value)).replace("_", " ").capitalize(),
+                legendgroup="navigation_mode",
+                legendgrouptitle={"text": "Navigation mode (background shading)"},
+            ),
+            row=1,
+            col=1,
+        )
+
+
 def gps_trajectory_figure(
     raw_imu_position: np.ndarray,
     imu_position: np.ndarray,
@@ -1307,11 +1421,6 @@ def gps_trajectory_figure(
 ) -> go.Figure:
     figure = go.Figure()
     for name, position in (
-        ("Raw IMU integration", raw_imu_position),
-        ("IMU", imu_position),
-        ("LiDAR", lidar_position),
-        ("IMU pose_delta cumsum", imu_cumulative_position),
-        ("LiDAR pose_delta cumsum", lidar_cumulative_position),
         ("Mimosa output", output_position),
         ("GPS", gps_position),
         ("AWSIM ground truth", awsim_position),
@@ -1643,15 +1752,28 @@ def write_report(
     gps: GpsSeries,
     mimosa_output: PoseSeries,
     awsim: PoseSeries,
+    mode: ModeSeries,
+    status: StatusSeries,
     max_time_difference: float,
     gps_max_time_difference: float,
     gps_alignment: str,
     plotlyjs: str,
 ) -> None:
     git_branch, git_commit = git_revision()
+    # Mode/status are stamped with the node clock, which can differ from the sensor stamps
+    # used by every other topic. Shift them onto the data clock so the plots line up.
+    clock_offset = status_clock_offset(status)
+    if abs(clock_offset) > 0.0:
+        print(
+            f"Mode/status stamps lead the sensor stamps by {clock_offset:.3f} s; "
+            "shifting them onto the sensor clock.",
+            file=sys.stderr,
+        )
+        status = replace(status, time=status.time - clock_offset)
+        mode = replace(mode, time=mode.time - clock_offset)
     available_start_times = [
         series.time[0]
-        for series in (imu, raw_imu, lidar, gps, mimosa_output, awsim)
+        for series in (imu, raw_imu, lidar, gps, mimosa_output, awsim, mode, status)
         if len(series) > 0
     ]
     if not available_start_times:
@@ -1663,6 +1785,18 @@ def write_report(
     gps_time = gps.time - start_time
     output_time = mimosa_output.time - start_time
     awsim_time = awsim.time - start_time
+    mode_time = mode.time - start_time
+    status_time = status.time - start_time
+    plot_end_time = max(
+        (
+            float(times[-1])
+            for times in (raw_imu_time, imu_time, lidar_time, gps_time, output_time, awsim_time)
+            if len(times) > 0
+        ),
+        default=0.0,
+    )
+    mode_spans = mode_segments(mode_time, mode.mode, plot_end_time)
+    output_sources = update_source_per_sample(mimosa_output.time, status)
 
     raw_imu_initial_pose_source = "the report origin with identity orientation"
     raw_imu_initial_position = np.zeros(3)
@@ -1862,6 +1996,10 @@ def write_report(
                 imu_cumulative_gt_position_error,
                 lidar_cumulative_gt_error_time,
                 lidar_cumulative_gt_position_error,
+                output_sources,
+                output_sources[output_gps_matches],
+                output_sources[output_gt_matches],
+                mode_spans,
             )
         )
 
@@ -1894,25 +2032,17 @@ def write_report(
                 imu_cumulative_gt_orientation_error,
                 lidar_cumulative_gt_error_time,
                 lidar_cumulative_gt_orientation_error,
+                output_sources,
+                output_sources[output_matches],
+                output_sources[output_gt_matches],
+                mode_spans,
             )
         )
 
-    figures.append(
-        imu_measurement_figure(
-            raw_imu_time,
-            raw_imu.linear_acceleration,
-            "Raw IMU linear acceleration",
-            "Acceleration [m/s²]",
-        )
-    )
-    figures.append(
-        imu_measurement_figure(
-            raw_imu_time,
-            raw_imu.angular_velocity,
-            "Raw IMU angular velocity",
-            "Angular velocity [rad/s]",
-        )
-    )
+    if len(status) > 0:
+        figures.append(sensor_connection_figure(status_time, status.sensor_connected))
+    if len(status) > 0 and len(mimosa_output) > 0:
+        figures.append(update_source_figure(output_time, output_sources))
 
     figures.append(
         gps_trajectory_figure(
@@ -1985,6 +2115,7 @@ def write_report(
 </head>
 <body>
   <h1>Mimosa IMU/LiDAR/output/GPS/AWSIM comparison</h1>
+  <p class="note">Mimosa output samples (including the Mimosa error traces) are colored by update source (mode/status stamps were shifted by {-clock_offset:+.3f} s from the node clock to the sensor clock): <span style="color:{SENSOR_COLORS[0]}">IMU</span>, <span style="color:{SENSOR_COLORS[1]}">LiDAR</span>, <span style="color:{SENSOR_COLORS[2]}">radar</span>, <span style="color:{SENSOR_COLORS[-1]}">unknown</span>.</p>
   <p class="note">The AWSIM odometry stream is already expressed in ROS coordinates with Z-up.
   Mimosa and AWSIM positions are aligned independently to GPS using {gps_alignment.upper()}.
   The raw IMU pose trace is dead reckoned from angular velocity and linear acceleration. The
@@ -2064,8 +2195,8 @@ def write_report(
 
 def default_output_path(bag_path: Path) -> Path:
     if bag_path.is_dir():
-        return bag_path / "factor_graph_report.html"
-    return bag_path.with_name(f"{bag_path.stem}_factor_graph_report.html")
+        return bag_path / "mimosa_report.html"
+    return bag_path.with_name(f"{bag_path.stem}_mimosa_report.html")
 
 
 def find_profile_config(profile: str) -> List[Path]:
@@ -2102,7 +2233,7 @@ def main() -> int:
     load_plotly()
 
     try:
-        series, raw_imu, gps, mimosa_output, awsim = read_bag(
+        series, raw_imu, gps, mimosa_output, awsim, mode, status = read_bag(
             args.bag.expanduser(),
             args.imu_topic,
             args.raw_imu_topic,
@@ -2110,6 +2241,8 @@ def main() -> int:
             args.gps_topic,
             args.odometry_topic,
             args.awsim_topic,
+            args.mode_topic,
+            args.status_topic,
         )
     except (FileNotFoundError, RuntimeError) as exc:
         raise SystemExit(str(exc)) from exc
@@ -2136,6 +2269,8 @@ def main() -> int:
         gps,
         mimosa_output,
         awsim,
+        mode,
+        status,
         args.max_time_difference,
         args.gps_max_time_difference,
         args.gps_alignment,

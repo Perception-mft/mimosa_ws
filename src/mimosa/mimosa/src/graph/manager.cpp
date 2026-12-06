@@ -43,11 +43,121 @@ Manager::Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager)
   pub_transform_stamped_ = pnh.create_publisher<geometry_msgs::msg::TransformStamped>("graph/transform", 1);
   pub_optimized_path_ = pnh.create_publisher<nav_msgs::msg::Path>("graph/optimized_path", 1);
 
+  // Latched topic: late subscribers immediately receive the last published mode.
+  clock_ = pnh.get_clock();
+  pub_mode_ = pnh.create_publisher<uas_msgs::msg::Mode>(
+    "/mast/navigation/mode", rclcpp::QoS(1).reliable().transient_local());
+  publishMode(uas_msgs::msg::ModeEnum::INITIALIZATION);
+
+  // Latched system status, republished periodically so sensor connection timeouts are reported.
+  pub_status_ = pnh.create_publisher<uas_msgs::msg::SystemStatus>(
+    "/mast/navigation/status", rclcpp::QoS(1).reliable().transient_local());
+  status_timer_ = pnh.create_wall_timer(
+    std::chrono::duration<double>(1.0 / config_.status_publish_rate), [this]() { publishStatus(); });
+  publishStatus();
+
   imu_manager_->setMeasurementCallback([this](const double ts) { handleImuMeasurement(ts); });
   imu_manager_->setPropagationCallback(
     [this](const double ts, const gtsam::NavState & nav_state, const State & base_state) {
       handleImuPropagation(ts, nav_state, base_state);
     });
+}
+
+namespace
+{
+int sensorIndex(const std::string & type)
+{
+  using uas_msgs::msg::SensorTypeEnum;
+  if (type == "imu") return SensorTypeEnum::IMU;
+  if (type == "lidar") return SensorTypeEnum::LIDAR;
+  if (type == "radar") return SensorTypeEnum::RADAR;
+  return -1;
+}
+}  // namespace
+
+void Manager::reportSensorMessage(const std::string & sensor_type, const double stamp)
+{
+  const int idx = sensorIndex(sensor_type);
+  if (idx < 0) return;
+  std::lock_guard<std::mutex> lock(status_mutex_);
+  sensor_status_[idx].received = true;
+  sensor_status_[idx].last_rx = clock_->now();
+  sensor_status_[idx].last_stamp = stamp;
+  // IMU propagation keeps navigation alive between corrections.
+  if (idx == uas_msgs::msg::SensorTypeEnum::IMU && init_finished_) {
+    last_nav_update_rx_ = sensor_status_[idx].last_rx;
+    if (!correction_pending_) {
+      last_update_source_ = static_cast<uint8_t>(idx);
+      last_update_stamp_ = stamp;
+    }
+  }
+}
+
+void Manager::reportGraphCorrection(const std::string & sensor_type)
+{
+  const int idx = sensorIndex(sensor_type);
+  if (idx < 0) return;
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    last_nav_update_rx_ = clock_->now();
+    last_update_source_ = static_cast<uint8_t>(idx);
+    last_update_stamp_ = sensor_status_[idx].last_stamp;
+    // Held until the next (fixed-rate) status message so the correction is not lost.
+    correction_pending_ = true;
+  }
+}
+
+void Manager::publishStatus()
+{
+  using namespace uas_msgs::msg;
+  const auto now = clock_->now();
+  SystemStatus msg;
+  msg.header.stamp = now;
+
+  std::lock_guard<std::mutex> lock(status_mutex_);
+  msg.mode = mode_;
+
+  msg.initialization_status =
+    init_finished_ ? ProcessStatusEnum::SUCCESS : ProcessStatusEnum::IN_PROGRESS;
+  msg.initialization_finish_ts = init_finish_ts_;
+
+  // Navigation is SUCCESS only while initialized and the graph/IMU propagation is fresh.
+  // Before initialization (or after a timeout) it is reported as FAILED (no IN_PROGRESS state).
+  const bool nav_alive =
+    init_finished_ && (now - last_nav_update_rx_).seconds() < config_.sensor_timeout;
+  msg.navigation_status = nav_alive ? ProcessStatusEnum::SUCCESS : ProcessStatusEnum::FAILED;
+  msg.navigation_last_update = last_update_source_;
+  msg.navigation_last_update_ts = toStamp(last_update_stamp_);
+
+  auto fill = [&](const SensorStatus & s, uint8_t & status, builtin_interfaces::msg::Time & ts) {
+    const bool connected = s.received && (now - s.last_rx).seconds() < config_.sensor_timeout;
+    status = connected ? ConnectionStatusEnum::CONNECTED : ConnectionStatusEnum::DISCONNECTED;
+    ts = toStamp(s.last_stamp);
+  };
+  fill(sensor_status_[SensorTypeEnum::IMU], msg.imu_status, msg.imu_last_ts);
+  fill(sensor_status_[SensorTypeEnum::LIDAR], msg.lidar_status, msg.lidar_last_ts);
+  fill(sensor_status_[SensorTypeEnum::RADAR], msg.radar_status, msg.radar_last_ts);
+
+  correction_pending_ = false;
+  pub_status_->publish(msg);
+}
+
+void Manager::publishMode(const uint8_t mode)
+{
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    mode_ = mode;
+    if (mode == uas_msgs::msg::ModeEnum::NAVIGATION) {
+      init_finished_ = true;
+      init_finish_ts_ = clock_->now();
+      last_nav_update_rx_ = clock_->now();
+    }
+  }
+  if (pub_status_) publishStatus();
+  uas_msgs::msg::Mode msg;
+  msg.header.stamp = clock_->now();
+  msg.mode = mode;
+  pub_mode_->publish(msg);
 }
 
 Manager::~Manager()
@@ -193,6 +303,7 @@ Manager::DeclarationResult Manager::declareNoLock(
     // * which would only help in the case of non stationary initialization. Non-stationary initialization is not supported yet.
     initializeGraph(ts, key, T_W_Bk, V3D::Zero(), imu_bias);
     initialized_ = true;
+    publishMode(uas_msgs::msg::ModeEnum::NAVIGATION);
     logger_->info("Graph initialized at ts: {} key: {}", ts, gdkf(key));
     return DeclarationResult::SUCCESS_INITIALIZED;
   }
@@ -526,6 +637,7 @@ Manager::DeclarationResult Manager::declareNoLock(
 
 void Manager::handleImuMeasurement(const double ts)
 {
+  reportSensorMessage("imu", ts);
   std::lock_guard<std::mutex> lock(graph_mutex_);
   if (initialized_) return;
 
@@ -905,10 +1017,14 @@ void declare_config(ManagerConfig & config)
     NameSpace ns("graph/manager");
     field(config.log_level, "log_level", "trace|debug|info|warn|error|critical");
     field(config.max_measurement_latency, "max_measurement_latency", "s");
+    field(config.sensor_timeout, "sensor_timeout", "s");
+    field(config.status_publish_rate, "status_publish_rate", "Hz");
     field(config.smoother, "smoother");
   }
 
   check(config.body_frame, NE, config.map_frame, "body_frame");
+  check(config.sensor_timeout, GT, 0.f, "sensor_timeout");
+  check(config.status_publish_rate, GT, 0.f, "status_publish_rate");
 }
 
 }  // namespace graph

@@ -20,6 +20,7 @@ find_package(rclcpp REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(std_msgs REQUIRED)
 find_package(tf2_ros REQUIRED)
+find_package(uas_msgs REQUIRED)
 find_package(visualization_msgs REQUIRED)
 find_package(config_utilities REQUIRED)
 find_package(OpenCV REQUIRED)
@@ -46,7 +47,7 @@ target_include_directories(${PROJECT_NAME}_lib PUBLIC
   ${PCL_INCLUDE_DIRS} ${OpenCV_INCLUDE_DIRS})
 ament_target_dependencies(${PROJECT_NAME}_lib
   cv_bridge geometry_msgs mimosa_msgs nav_msgs pcl_conversions rclcpp
-  sensor_msgs std_msgs tf2_ros visualization_msgs)
+  sensor_msgs std_msgs tf2_ros uas_msgs visualization_msgs)
 target_link_libraries(${PROJECT_NAME}_lib
   config_utilities::config_utilities ${PCL_LIBRARIES} gtsam gtsam_unstable
   gtsam_points::gtsam_points ${OpenCV_LIBS} spdlog::spdlog OpenMP::OpenMP_CXX)
@@ -64,7 +65,7 @@ install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch
   FILES_MATCHING PATTERN "*.launch.py")
 install(PROGRAMS
   scripts/dataset_evaluation.py scripts/topic_to_file.py
-  scripts/tum_path_publisher.py scripts/factor_graph_state_report.py
+  scripts/tum_path_publisher.py scripts/mimosa_report.py
   scripts/plot_imu_report.py
   scripts/batch_process.sh scripts/run_mimosa_bag.sh
   DESTINATION lib/${PROJECT_NAME})
@@ -72,7 +73,7 @@ install(PROGRAMS
 ament_export_targets(export_${PROJECT_NAME} HAS_LIBRARY_TARGET)
 ament_export_dependencies(
   cv_bridge geometry_msgs mimosa_msgs nav_msgs pcl_conversions rclcpp
-  sensor_msgs std_msgs tf2_ros visualization_msgs)
+  sensor_msgs std_msgs tf2_ros uas_msgs visualization_msgs)
 ament_package()
 
 if(FALSE) # Legacy ROS 1/catkin build retained below for migration history.
