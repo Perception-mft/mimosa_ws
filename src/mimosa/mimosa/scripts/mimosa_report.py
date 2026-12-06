@@ -12,7 +12,7 @@ import sqlite3
 import subprocess
 import struct
 import sys
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
@@ -529,6 +529,20 @@ def records_to_status_series(records: List[dict]) -> StatusSeries:
         sensor_connected=np.asarray([item["connected"] for item in records], dtype=bool).reshape(n, 3),
         sensor_last_time=np.asarray([item["last_time"] for item in records], dtype=float).reshape(n, 3),
     )
+
+
+def status_clock_offset(status: StatusSeries) -> float:
+    """Seconds by which the status/mode header stamps (node clock) lead the sensor stamps.
+
+    Each status message carries the stamp of the latest IMU/LiDAR/radar message it saw, so
+    header.stamp - sensor_last_ts measures the offset between the node clock and the data
+    clock (plus a small processing latency). Returns 0 if it cannot be measured.
+    """
+    if len(status) == 0:
+        return 0.0
+    difference = status.time[:, None] - status.sensor_last_time
+    difference = difference[np.isfinite(difference)]
+    return float(np.median(difference)) if len(difference) else 0.0
 
 
 def update_source_per_sample(sample_time: np.ndarray, status: StatusSeries) -> np.ndarray:
@@ -1716,6 +1730,17 @@ def write_report(
     plotlyjs: str,
 ) -> None:
     git_branch, git_commit = git_revision()
+    # Mode/status are stamped with the node clock, which can differ from the sensor stamps
+    # used by every other topic. Shift them onto the data clock so the plots line up.
+    clock_offset = status_clock_offset(status)
+    if abs(clock_offset) > 0.0:
+        print(
+            f"Mode/status stamps lead the sensor stamps by {clock_offset:.3f} s; "
+            "shifting them onto the sensor clock.",
+            file=sys.stderr,
+        )
+        status = replace(status, time=status.time - clock_offset)
+        mode = replace(mode, time=mode.time - clock_offset)
     available_start_times = [
         series.time[0]
         for series in (imu, raw_imu, lidar, gps, mimosa_output, awsim, mode, status)
@@ -2058,7 +2083,7 @@ def write_report(
 </head>
 <body>
   <h1>Mimosa IMU/LiDAR/output/GPS/AWSIM comparison</h1>
-  <p class="note">Mimosa output samples (including the Mimosa error traces) are colored by update source: <span style="color:{SENSOR_COLORS[0]}">IMU</span>, <span style="color:{SENSOR_COLORS[1]}">LiDAR</span>, <span style="color:{SENSOR_COLORS[2]}">radar</span>, <span style="color:{SENSOR_COLORS[-1]}">unknown</span>.</p>
+  <p class="note">Mimosa output samples (including the Mimosa error traces) are colored by update source (mode/status stamps were shifted by {-clock_offset:+.3f} s from the node clock to the sensor clock): <span style="color:{SENSOR_COLORS[0]}">IMU</span>, <span style="color:{SENSOR_COLORS[1]}">LiDAR</span>, <span style="color:{SENSOR_COLORS[2]}">radar</span>, <span style="color:{SENSOR_COLORS[-1]}">unknown</span>.</p>
   <p class="note">The AWSIM odometry stream is already expressed in ROS coordinates with Z-up.
   Mimosa and AWSIM positions are aligned independently to GPS using {gps_alignment.upper()}.
   The raw IMU pose trace is dead reckoned from angular velocity and linear acceleration. The
