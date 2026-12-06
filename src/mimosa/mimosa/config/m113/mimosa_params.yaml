@@ -73,7 +73,7 @@ lidar:
   manager:
     log_level: warn
     enabled: true
-    use_to_init: true
+    use_to_init: false
     reliable_qos: true
     initial_skip: 2 # number of initial pointclouds to drop
     transpose_pointcloud: false # Transpose the pointcloud to have height correspond to the number of rings and width correspond to the number of points per ring

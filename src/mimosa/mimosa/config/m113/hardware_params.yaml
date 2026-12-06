@@ -6,7 +6,7 @@ platform:
   size: [3.0, 6.0, 5.0]
 
 imu:
-  topic: /awsim/sensing/imu/data
+  topic: /sensing/imu/imu_error
 
 lidar:
   topic: /sensing/lidar/Front/pointcloud_raw

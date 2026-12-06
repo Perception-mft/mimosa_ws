@@ -309,8 +309,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--imu-topic", default=DEFAULT_IMU_TOPIC)
     parser.add_argument(
         "--raw-imu-topic",
-        default=DEFAULT_RAW_IMU_TOPIC,
-        help="sensor_msgs/msg/Imu input topic plotted in the report",
+        default=None,
+        help=(
+            "sensor_msgs/msg/Imu input topic plotted in the report "
+            "(default: imu.topic from the profile's hardware_params.yaml)"
+        ),
     )
     parser.add_argument("--lidar-topic", default=DEFAULT_LIDAR_TOPIC)
     parser.add_argument("--gps-topic", default=DEFAULT_GPS_TOPIC)
@@ -2211,6 +2214,22 @@ def find_profile_config(profile: str) -> List[Path]:
     raise FileNotFoundError(f"Could not find YAML configuration for profile '{profile}'; searched: {searched}")
 
 
+def hardware_param(profile_config: List[Path], dotted_key: str) -> Optional[str]:
+    """Read a dotted key (e.g. imu.topic) from the profile's hardware_params.yaml."""
+    path = next((c for c in profile_config if c.name == "hardware_params.yaml"), None)
+    if path is None:
+        return None
+    try:
+        import yaml
+
+        value = yaml.safe_load(path.read_text()) or {}
+    except (ImportError, OSError, ValueError):
+        return None
+    for key in dotted_key.split("."):
+        value = value.get(key) if isinstance(value, dict) else None
+    return str(value) if value else None
+
+
 def copy_profile_config(output: Path, profile: str, configs: List[Path]) -> List[Path]:
     destinations = []
     for config in configs:
@@ -2230,6 +2249,9 @@ def main() -> int:
         profile_config = find_profile_config(args.profile)
     except FileNotFoundError as exc:
         raise SystemExit(str(exc)) from exc
+    if args.raw_imu_topic is None:
+        args.raw_imu_topic = hardware_param(profile_config, "imu.topic") or DEFAULT_RAW_IMU_TOPIC
+    print(f"Raw IMU topic: {args.raw_imu_topic}")
     load_plotly()
 
     try:

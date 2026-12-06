@@ -161,7 +161,7 @@ public:
   // A measurement from this sensor was successfully added to the graph.
   void reportGraphCorrection(const std::string & sensor_type);
   void getCurrentState(State & state);
-  void getStateUpto(const double ts, State & state);
+  bool getStateUpto(const double ts, State & state);
   void define(
     const gtsam::NonlinearFactorGraph & graph, gtsam::Values & optimized_values,
     const DeclarationResult result);
@@ -194,7 +194,7 @@ private:
     const double ts, const gtsam::Key key, const gtsam::Pose3 & T_W_B, const V3D & vel,
     const gtsam::imuBias::ConstantBias & bias,
     const gtsam::NonlinearFactorGraph & additional_factors = {});
-  void getStateUptoNoLock(const double ts, State & state);
+  bool getStateUptoNoLock(const double ts, State & state);
   void rekeyOneStepFactors(
     const gtsam::NonlinearFactorGraph & one_step_factors, const gtsam::Key new_key,
     gtsam::NonlinearFactorGraph & rekeyed_one_step_factors);
