@@ -65,7 +65,7 @@ install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch
   FILES_MATCHING PATTERN "*.launch.py")
 install(PROGRAMS
   scripts/dataset_evaluation.py scripts/topic_to_file.py
-  scripts/tum_path_publisher.py scripts/factor_graph_state_report.py
+  scripts/tum_path_publisher.py scripts/mimosa_report.py
   scripts/plot_imu_report.py
   scripts/batch_process.sh scripts/run_mimosa_bag.sh
   DESTINATION lib/${PROJECT_NAME})

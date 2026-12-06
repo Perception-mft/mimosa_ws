@@ -5,7 +5,7 @@
       "name": "Debug factor graph report (mimosa_move1_no_lidar)",
       "type": "debugpy",
       "request": "launch",
-      "program": "${workspaceFolder}/src/mimosa/mimosa/scripts/factor_graph_state_report.py",
+      "program": "${workspaceFolder}/src/mimosa/mimosa/scripts/mimosa_report.py",
       "args": [
         "/home/tal/git_repos/uas/src/mimosa/rosbags/mimosa_move1_no_lidar"
       ],

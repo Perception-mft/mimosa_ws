@@ -95,11 +95,11 @@ show cumulative IMU and LiDAR motion without deriving increments from later stat
 Generate an interactive comparison report from a ROS 2 bag containing these topics:
 
 ```bash
-python3 src/mimosa/mimosa/scripts/factor_graph_state_report.py /path/to/ros2_bag \
-  --output factor_graph_report.html
+python3 src/mimosa/mimosa/scripts/mimosa_report.py /path/to/ros2_bag \
+  --output mimosa_report.html
 ```
 
-When `--output` is omitted, the report is written to `factor_graph_report.html` inside the ROS 2 bag
+When `--output` is omitted, the report is written to `mimosa_report.html` inside the ROS 2 bag
 directory. The M113 profile configuration is also copied into the report directory as `m113.yaml`
 so the parameters used for the run can be kept with the report.
 

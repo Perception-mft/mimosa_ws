@@ -9,7 +9,7 @@ imu:
     ts_offset: 0
     reliable_qos: true
     max_buffer_duration: 30
-    pose_init_wait_secs: 1
+    pose_init_wait_secs: 10
     pose_init_max_acc_std: 0.2 # [m/s^2]
     pose_init_max_gyro_std: 0.02 # [rad/s]
     pose_init_max_gyro_mean: 0.05 # [rad/s]
@@ -37,7 +37,7 @@ graph:
     log_level: warn
     max_measurement_latency: 0.25 # seconds # measurements that are older than this (wrt the latest state in the lag) will be discarded. Should be approximately half the lag time.
     sensor_timeout: 1.0 # seconds # no message for this long => sensor reported DISCONNECTED in /mast/navigation/status
-    status_publish_rate: 2.0 # Hz # rate of /mast/navigation/status
+    status_publish_rate: 400.0 # Hz # rate of /mast/navigation/status
     smoother:
       lag: 2.0 # seconds
       wildfire_threshold: 0.001
