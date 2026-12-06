@@ -215,6 +215,10 @@ protected:
   // If true, this function will set the value of header_ts_
   inline bool passesCommonValidations(const typename MsgT::ConstSharedPtr msg)
   {
+    // Report liveness for the system status before any validation can drop the message
+    if (isEnabled()) {
+      graph_manager_->reportSensorMessage(manager_type_, rclcpp::Time(msg->header.stamp).seconds());
+    }
     return isEnabled() && isImuReady() && handleInitialSkip() && validateTimestamp(msg) &&
            validateMessage(msg);
   }
@@ -256,6 +260,7 @@ protected:
       case graph::Manager::DeclarationResult::SUCCESS_SAME_KEY:
       case graph::Manager::DeclarationResult::SUCCESS_OUT_OF_ORDER:
       case graph::Manager::DeclarationResult::SUCCESS_NORMAL:
+        graph_manager_->reportGraphCorrection(manager_type_);
         return true;
 
       default:
