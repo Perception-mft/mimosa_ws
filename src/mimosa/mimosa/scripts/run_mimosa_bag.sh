@@ -10,7 +10,7 @@ Usage:
 
 Starts MIMOSA, records all topics to OUTPUT_BAG, and plays all topics from
 INPUT_BAG. When playback ends, the recording is stopped cleanly and
-mimosa_report.py and plot_imu_report.py are run on the new bag.
+mimosa_report.py, plot_imu_report.py and lidar_bag_report.py are run on the new bag.
 Topic names for the reports are read from the profile's hardware_params.yaml.
 
 Defaults:
@@ -39,6 +39,8 @@ Options:
   --report-arg ARG        Extra factor-graph report argument (repeatable)
   --imu-report-output FILE  IMU report path (default: OUTPUT_BAG/imu_report.html)
   --imu-report-arg ARG    Extra plot_imu_report.py argument (repeatable)
+  --lidar-report-output FILE  Lidar report path (default: OUTPUT_BAG/lidar_report.html)
+  --lidar-report-arg ARG  Extra lidar_bag_report.py argument (repeatable)
   -h, --help              Show this help
 
 OUTPUT_BAG must not already exist because ros2 bag record creates it.
@@ -84,11 +86,13 @@ EXTRA_PLAY_ARGS=()
 EXTRA_REPORT_ARGS=()
 IMU_REPORT_OUTPUT=
 EXTRA_IMU_REPORT_ARGS=()
+LIDAR_REPORT_OUTPUT=
+EXTRA_LIDAR_REPORT_ARGS=()
 POSITIONAL=()
 
 while (($#)); do
   case "$1" in
-    --profile|--imu-error-model|--imu-error-profile|--viz|--rviz-gpu|--config-override|--startup-delay|--record-delay|--rate|--start-offset|--report-output|--imu-report-output|--imu-report-arg|--launch-arg|--record-arg|--play-arg|--report-arg)
+    --profile|--imu-error-model|--imu-error-profile|--viz|--rviz-gpu|--config-override|--startup-delay|--record-delay|--rate|--start-offset|--report-output|--imu-report-output|--imu-report-arg|--lidar-report-output|--lidar-report-arg|--launch-arg|--record-arg|--play-arg|--report-arg)
       (($# >= 2)) || die "$1 requires a value"
       option=$1
       value=$2
@@ -107,6 +111,8 @@ while (($#)); do
         --report-output) REPORT_OUTPUT=$value ;;
         --imu-report-output) IMU_REPORT_OUTPUT=$value ;;
         --imu-report-arg) EXTRA_IMU_REPORT_ARGS+=("$value") ;;
+        --lidar-report-output) LIDAR_REPORT_OUTPUT=$value ;;
+        --lidar-report-arg) EXTRA_LIDAR_REPORT_ARGS+=("$value") ;;
         --launch-arg) EXTRA_LAUNCH_ARGS+=("$value") ;;
         --record-arg) EXTRA_RECORD_ARGS+=("$value") ;;
         --play-arg) EXTRA_PLAY_ARGS+=("$value") ;;
@@ -215,6 +221,7 @@ PY
 mimosa_prefix=$(ros2 pkg prefix mimosa 2>/dev/null || true)
 HARDWARE_PARAMS="$mimosa_prefix/share/mimosa/config/$PROFILE/hardware_params.yaml"
 [[ -f "$HARDWARE_PARAMS" ]] || die "hardware_params.yaml not found for profile '$PROFILE': $HARDWARE_PARAMS"
+LIDAR_TOPIC=$(hardware_param lidar.topic) || die "could not read lidar.topic from $HARDWARE_PARAMS"
 IMU_TOPIC=$(hardware_param imu.topic) || die "could not read imu.topic from $HARDWARE_PARAMS"
 [[ -n "$IMU_TOPIC" ]] || die "imu.topic is empty in $HARDWARE_PARAMS"
 
@@ -285,6 +292,13 @@ imu_report_cmd+=("${EXTRA_IMU_REPORT_ARGS[@]}")
 
 echo "Generating IMU report (topic=$IMU_TOPIC)..."
 "${imu_report_cmd[@]}"
+
+lidar_report_cmd=(ros2 run mimosa lidar_bag_report.py "$OUTPUT_BAG" --cloud-topic "$LIDAR_TOPIC"
+  --output "${LIDAR_REPORT_OUTPUT:-$OUTPUT_BAG/lidar_report.html}")
+lidar_report_cmd+=("${EXTRA_LIDAR_REPORT_ARGS[@]}")
+
+echo "Generating lidar report (cloud topic=$LIDAR_TOPIC)..."
+"${lidar_report_cmd[@]}"
 echo "Completed recording and report for: $OUTPUT_BAG"
 
 trap - EXIT INT TERM

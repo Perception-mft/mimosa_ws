@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
 """Statistics report for MIMOSA lidar topics in a ROS 2 bag.
 
-Reads ``/mimosa_node/lidar/geometric/debug`` (LidarGeometricDebug) and
-``/debug/lidar/state`` (FactorGraphState) and writes one self-contained,
-interactive Plotly HTML report: summary tables, timing, correspondence and
-rejection statistics, localizability / degeneracy, lidar-only trajectory,
-velocity, IMU biases, per-step motion and, when available, the error against
-ground truth (``/awsim/gt/odometry``).
+Reads the lidar PointCloud2 topic (rate section only), ``/debug/lidar/state``
+(FactorGraphState) and writes one self-contained, interactive Plotly HTML
+report: point cloud rate / timing, per-step motion and, when available, the
+error against ground truth (``/awsim/gt/odometry``).
 
 Run with ROS 2 and the workspace sourced, using the venv that has plotly:
 
@@ -22,7 +20,7 @@ from pathlib import Path
 
 import numpy as np
 
-DEBUG_TOPIC = "/mimosa_node/lidar/geometric/debug"
+CLOUD_TOPIC = "/sensing/lidar/Front/pointcloud_raw"
 STATE_TOPIC = "/debug/lidar/state"
 GT_TOPIC = "/awsim/gt/odometry"
 AXES = ("x", "y", "z")
@@ -92,6 +90,28 @@ def stamp_s(bag_ns: int, msg) -> float:
     return bag_ns * 1e-9
 
 
+def read_cloud_stamps(bag: Path, storage_id: str, topic: str) -> np.ndarray:
+    """Header stamps [s] of a sensor_msgs/PointCloud2 topic, read from the raw CDR without deserializing the cloud."""
+    import struct
+
+    import rosbag2_py
+
+    if storage_id == "auto":
+        storage_id = "mcap" if list(bag.glob("*.mcap")) or bag.suffix == ".mcap" else "sqlite3"
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id=storage_id), rosbag2_py.ConverterOptions("", ""))
+    if topic not in {t.name for t in reader.get_all_topics_and_types()}:
+        return np.zeros(0)
+    reader.set_filter(rosbag2_py.StorageFilter(topics=[topic]))
+    t = []
+    while reader.has_next():
+        _, data, bag_ns = reader.read_next()
+        fmt = "<iI" if data[1] == 1 else ">iI"  # CDR encapsulation: byte 1 = little endian flag
+        sec, nsec = struct.unpack_from(fmt, data, 4)  # std_msgs/Header.stamp is the first field
+        t.append(sec + nsec * 1e-9 if (sec or nsec) else bag_ns * 1e-9)
+    return np.asarray(t)
+
+
 # --------------------------------------------------------------------------- helpers
 def quat_to_rpy_deg(q: np.ndarray) -> np.ndarray:
     x, y, z, w = q.T
@@ -143,6 +163,16 @@ def stats_table(rows: dict[str, np.ndarray], unit: dict[str, str] | None = None)
 def kv_table(items: list[tuple[str, str]]) -> str:
     rows = "".join(f"<tr><td>{html.escape(k)}</td><td>{html.escape(v)}</td></tr>" for k, v in items)
     return f"<table class='kv'><tbody>{rows}</tbody></table>"
+
+
+def para(text: str) -> str:
+    return f"<p style='font-size:13px;color:#444;max-width:900px'>{text}</p>"
+
+
+def topics_line(*items: tuple[str, str]) -> str:
+    """'Topics used' line: (topic, role) pairs."""
+    body = "; ".join(f"<code>{html.escape(t)}</code> ({html.escape(r)})" for t, r in items)
+    return f"<p style='font-size:13px;color:#444'><b>Topics used:</b> {body}</p>"
 
 
 def rate_stats(t: np.ndarray) -> list[tuple[str, str]]:
@@ -273,7 +303,7 @@ def timing_section_content(t: np.ndarray, go, make_subplots, layout) -> str | tu
     return table + note, fig
 
 
-def build_figures(debug, state, gt):
+def build_figures(cloud_t, state, gt, topics):
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
@@ -283,50 +313,67 @@ def build_figures(debug, state, gt):
     def line(fig, x, y, name, row=None, col=None, color=None, **kw):
         fig.add_trace(go.Scattergl(x=x, y=y, mode="lines", name=name, line=dict(color=color, width=1.2), **kw), row=row, col=col)
 
-    if debug is not None and debug["t"].size:
-        blurb, figs = kv_table(rate_stats(debug["t"])), []
-        tc = timing_section_content(debug["t"], go, make_subplots, layout)
+    if cloud_t.size:
+        blurb = para(
+            "Arrival statistics of the raw lidar point cloud topic, from the message header stamps: message count, "
+            "mean rate and the gaps between scans. The plots show the time between scans (dt), the instantaneous rate "
+            "(1/dt) and its first and second derivatives. Spikes in dt or gaps larger than twice the median point to "
+            "dropped scans or a stalled driver or playback; non-monotonic stamps indicate a timestamping problem."
+        ) + topics_line((topics["cloud"], "PointCloud2, header stamps only")) + kv_table(rate_stats(cloud_t))
+        figs = []
+        tc = timing_section_content(cloud_t, go, make_subplots, layout)
         if tc:
             blurb += tc[0]
             figs.append(tc[1])
-        sections.append(("Scan rate (LidarGeometricDebug)", blurb, figs))
+        sections.append(("Lidar point cloud rate", blurb, figs))
 
     if state is not None and state["t"].size:
-        blurb = kv_table(rate_stats(state["t"]) + _index_stats(state["idx"]))
-        figs = []
-        tc = timing_section_content(state["t"], go, make_subplots, layout)
-        if tc:
-            blurb += tc[0]
-            figs.append(tc[1])
-        sections.append(("State message rate (FactorGraphState)", blurb, figs))
-        sections.append(_step_section(state, go, make_subplots, layout, line))
+        title, blurb, figs = _step_section(state, go, make_subplots, layout, line)
+        sections.append((title, topics_line((topics["state"], "FactorGraphState, pose")) + blurb, figs))
         if gt is not None and gt["t"].size > 3 and state["t"].size > 3:
-            sections.append(_gt_section(state, gt, go, make_subplots, layout, line))
+            title, blurb, figs = _gt_section(state, gt, go, make_subplots, layout, line)
+            sections.append((title, topics_line((topics["state"], "FactorGraphState, estimate pose"),
+                                                (topics["gt"], "nav_msgs/Odometry, ground truth")) + blurb, figs))
     return sections
 
 
-def _step_section(state, go, make_subplots, layout, line):
-    """Motion between consecutive lidar states (pose_delta, previous body frame) and its cumsum."""
-    t = state["t"] - state["t"][0]
-    dp = state["dpos"]  # [m] in the previous body frame
-    q = state["dquat"] / np.linalg.norm(state["dquat"], axis=1, keepdims=True)
-    q = np.where(q[:, 3:4] < 0, -q, q)  # shortest rotation
+def _rotvec_deg(quat: np.ndarray) -> np.ndarray:
+    """xyzw quaternions -> shortest-rotation vectors [deg]."""
+    q = quat / np.linalg.norm(quat, axis=1, keepdims=True)
+    q = np.where(q[:, 3:4] < 0, -q, q)
     half = np.arccos(np.clip(q[:, 3], -1, 1))
     sin_half = np.sin(half)
-    axis_scale = np.where(sin_half > 1e-9, 2 * half / np.where(sin_half > 1e-9, sin_half, 1), 2.0)
-    rot = np.degrees(q[:, :3] * axis_scale[:, None])  # rotation vector [deg]
+    scale = np.where(sin_half > 1e-9, 2 * half / np.where(sin_half > 1e-9, sin_half, 1), 2.0)
+    return np.degrees(q[:, :3] * scale[:, None])
+
+
+def _relative_pose(pos: np.ndarray, quat: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """T_{k-1}^-1 T_k for consecutive poses: translation in the previous body frame and relative xyzw quaternion."""
+    rot = quat_to_matrix(quat)
+    dp = np.einsum("nji,nj->ni", rot[:-1], pos[1:] - pos[:-1])  # R_{k-1}^T (p_k - p_{k-1})
+    x1, y1, z1, w1 = (quat[:-1, i] * (-1 if i < 3 else 1) for i in range(4))  # conjugate of q_{k-1}
+    x2, y2, z2, w2 = (quat[1:, i] for i in range(4))
+    dq = np.stack([w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
+                   w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
+                   w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
+                   w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2], axis=1)
+    return dp, dq
+
+
+def _step_section(state, go, make_subplots, layout, line):
+    """Motion between consecutive lidar states, recomputed from the published (pre-GTSAM-update) state poses."""
+    t = state["t"][1:] - state["t"][0]
+    dp, dq = _relative_pose(state["pos"], state["quat"])
+    rot = _rotvec_deg(dq)
     lab = ("x", "y", "z")
 
-    fig = make_subplots(rows=2, cols=2, shared_xaxes=True, vertical_spacing=0.09, horizontal_spacing=0.08,
-                        column_titles=("Per-update step", "Cumulative sum (cumsum)"),
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.09,
                         row_titles=("translation [m]", "rotation [deg]"))
     for a in range(3):
         for r, (v, nm) in enumerate(((dp, "t"), (rot, "rot")), 1):
             name = f"{nm} {lab[a]}"
-            line(fig, t, v[:, a], name, r, 1, COLORS[a], legendgroup=name, showlegend=False)
-            line(fig, t, np.cumsum(v[:, a]), name, r, 2, COLORS[a], legendgroup=name, showlegend=(r == 1))
+            line(fig, t, v[:, a], name, r, 1, COLORS[a], legendgroup=name, showlegend=(r == 1))
     fig.update_xaxes(title_text="time [s]", row=2, col=1)
-    fig.update_xaxes(title_text="time [s]", row=2, col=2)
     fig.update_layout(**{**layout, "height": 650})
 
     rows = {f"step trans {l}": dp[:, a] for a, l in enumerate(lab)}
@@ -334,37 +381,14 @@ def _step_section(state, go, make_subplots, layout, line):
     rows["|step trans|"] = np.linalg.norm(dp, axis=1)
     rows["step rotation angle"] = np.linalg.norm(rot, axis=1)
     units = {k: ("deg" if "rot" in k else "m") for k in rows}
-    note = ("<p style='font-size:12.5px;color:#555'>From <code>pose_delta</code> of /debug/lidar/state: the motion from the "
-            "previous graph pose to this one, expressed in the previous body frame. It is the fused (IMU + ICP) step, "
-            "not a lidar-only registration. Summing body-frame steps mixes frames, so the cumsum is a "
-            "magnitude-of-motion indicator, not a trajectory.</p>")
-    # World-frame cumsum: rotate each step by the previous state's orientation, then sum.
-    idx, pos = state["idx"], state["pos"]
-    rot_w = quat_to_matrix(state["quat"])
-    cons = np.diff(idx) == 1  # step i+1 starts at message i only when the keys are consecutive
-    step_w = np.einsum("nij,nj->ni", rot_w[:-1], dp[1:])
-    step_w[~cons] = (pos[1:] - pos[:-1])[~cons]  # previous state not in the bag: use the position difference
-    cum_w = np.concatenate([np.zeros((1, 3)), np.cumsum(step_w, axis=0)])
-    p_rel = pos - pos[0]
-    err = cum_w - p_rel
-    fig2 = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.09,
-                         row_titles=("position vs world-frame cumsum [m]", "cumsum - position [m]"))
-    for a in range(3):
-        line(fig2, t, p_rel[:, a], f"position {lab[a]}", 1, 1, COLORS[a], legendgroup=f"p{a}")
-        line(fig2, t, cum_w[:, a], f"cumsum(R·step) {lab[a]}", 1, 1, COLORS[a], legendgroup=f"c{a}")
-        fig2.data[-1].line.dash = "dash"
-        line(fig2, t, err[:, a], f"error {lab[a]}", 2, 1, COLORS[a], legendgroup=f"e{a}")
-    fig2.update_xaxes(title_text="time [s]", row=2, col=1)
-    fig2.update_layout(**{**layout, "height": 650})
-    n_gap = int((~cons).sum())
-    note2 = ("<p style='font-size:12.5px;color:#555'>Each step is rotated into the world frame by the previous state's "
-             "orientation (<code>R<sub>k-1</sub> · pose_delta</code>) before summing, then compared with the position "
-             f"relative to the first state. Max |error| {np.abs(err).max():.4f} m."
-             + (f" {n_gap} step(s) follow a missing state and use the position difference." if n_gap else "")
-             + "</p>")
-    rows2 = {f"cumsum - position {l}": err[:, a] for a, l in enumerate(lab)}
-    return ("Motion between consecutive lidar states (pose_delta)",
-            note + stats_table(rows, units) + note2 + stats_table(rows2, {k: "m" for k in rows2}), [fig, fig2])
+    n_gap = int((np.diff(state["idx"]) != 1).sum())
+    note = para("Per-update motion between consecutive lidar states, expressed in the previous body frame "
+                "(translation, top; rotation vector, bottom). It is computed here from the <code>pose</code> of consecutive "
+                "FactorGraphState messages, <code>T<sub>k-1</sub><sup>-1</sup>&middot;T<sub>k</sub></code>, i.e. the step "
+                "between the states as published, before the GTSAM graph update. It is the fused (IMU + ICP) step, "
+                f"not a lidar-only registration. {n_gap} state-index gap(s) in this bag. Use it to spot jumps, jitter or "
+                "implausible speeds between consecutive lidar updates.")
+    return ("Motion between consecutive lidar states (before GTSAM update)", note + stats_table(rows, units), [fig])
 
 
 def _index_stats(idx: np.ndarray) -> list[tuple[str, str]]:
@@ -442,7 +466,12 @@ def _gt_section(state, gt, go, make_subplots, layout, line):
     ori_fig.update_xaxes(title_text="time [s]", row=3, col=2)
     ori_fig.update_layout(**{**layout, "height": 750})
 
-    return ("Position &amp; orientation vs ground truth", kv + stats_table(rows, units), [pos_fig, ori_fig])
+    return ("Position &amp; orientation vs ground truth", para(
+        "Compares the estimated lidar-state trajectory with the ground-truth odometry. The whole run is first aligned with "
+        "one rigid transform (Umeyama on positions), so errors show drift and shape differences, not the initial frame "
+        "offset. Left plots overlay the estimate on GT per axis; right plots show the error (estimate &minus; GT). "
+        "ATE RMSE summarises the position error, and the orientation error is the angle of the relative rotation.")
+        + kv + stats_table(rows, units), [pos_fig, ori_fig])
 
 
 CSS = """
@@ -488,7 +517,7 @@ def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("bag", type=Path, help="ROS 2 bag directory (or .mcap/.db3 file)")
     p.add_argument("-o", "--output", type=Path, help="output HTML (default: <bag_dir>/lidar_report.html)")
-    p.add_argument("--debug-topic", default=DEBUG_TOPIC)
+    p.add_argument("--cloud-topic", default=CLOUD_TOPIC, help="PointCloud2 topic used for the rate section")
     p.add_argument("--state-topic", default=STATE_TOPIC)
     p.add_argument("--gt-topic", default=GT_TOPIC, help="ground-truth nav_msgs/Odometry ('' to disable)")
     p.add_argument("--storage-id", default="auto", help="auto, mcap or sqlite3")
@@ -496,23 +525,24 @@ def main() -> None:
     args = p.parse_args()
 
     bag = args.bag.resolve()
-    topics = [args.debug_topic, args.state_topic] + ([args.gt_topic] if args.gt_topic else [])
+    topics = [args.state_topic] + ([args.gt_topic] if args.gt_topic else [])
     data, _ = read_bag(bag, args.storage_id, topics)
-    missing = [t for t in topics if t not in data]
+    cloud_t = read_cloud_stamps(bag, args.storage_id, args.cloud_topic)
+    print(f"{args.cloud_topic}: {cloud_t.size} messages")
+    missing = [t for t in topics if t not in data] + ([args.cloud_topic] if not cloud_t.size else [])
     for t, m in data.items():
         print(f"{t}: {len(m)} messages")
     for t in missing:
         print(f"warning: topic {t} not in bag")
 
-    debug = extract_debug(data[args.debug_topic]) if data.get(args.debug_topic) else None
     state = extract_state(data[args.state_topic]) if data.get(args.state_topic) else None
     gt = extract_gt(data[args.gt_topic]) if args.gt_topic and data.get(args.gt_topic) else None
-    if debug is None and state is None:
-        raise SystemExit("neither lidar topic has messages; nothing to report")
+    if not cloud_t.size and state is None:
+        raise SystemExit("no lidar messages; nothing to report")
 
     bag_dir = bag.parent if bag.is_file() else bag
     out = args.output or bag_dir / "lidar_report.html"
-    write_html(out, bag, build_figures(debug, state, gt), missing, args.embed_plotly)
+    write_html(out, bag, build_figures(cloud_t, state, gt, dict(cloud=args.cloud_topic, state=args.state_topic, gt=args.gt_topic)), missing, args.embed_plotly)
     print(f"wrote {out}")
 
 
