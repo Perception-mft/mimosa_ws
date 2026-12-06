@@ -1329,6 +1329,36 @@ def add_update_source_legend(figure: go.Figure, output_sources: Optional[np.ndar
         )
 
 
+def update_source_figure(output_time: np.ndarray, output_sources: np.ndarray) -> go.Figure:
+    """Which sensor produced each Mimosa output sample (one y level per sensor)."""
+    figure = go.Figure()
+    for index, name in enumerate(SENSOR_NAMES):
+        selected = output_sources == index
+        figure.add_trace(
+            go.Scattergl(
+                x=output_time[selected],
+                y=np.full(int(selected.sum()), index),
+                name=f"{name} ({int(selected.sum())})",
+                mode="markers",
+                marker={"color": SENSOR_COLORS[index], "size": 5},
+            )
+        )
+    figure.update_layout(
+        title="Sensor behind each Mimosa output sample",
+        height=400,
+        hovermode="closest",
+        template="plotly_white",
+        legend={"orientation": "h"},
+        xaxis_title="Time from first sample [s]",
+        yaxis={
+            "tickvals": list(range(len(SENSOR_NAMES))),
+            "ticktext": list(SENSOR_NAMES),
+            "range": [-0.5, len(SENSOR_NAMES) - 0.5],
+        },
+    )
+    return figure
+
+
 def mode_segments(
     mode_time: np.ndarray, mode: np.ndarray, end_time: float
 ) -> List[Tuple[float, float, int]]:
@@ -2011,6 +2041,8 @@ def write_report(
 
     if len(status) > 0:
         figures.append(sensor_connection_figure(status_time, status.sensor_connected))
+    if len(status) > 0 and len(mimosa_output) > 0:
+        figures.append(update_source_figure(output_time, output_sources))
 
     figures.append(
         gps_trajectory_figure(
