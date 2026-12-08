@@ -105,6 +105,8 @@ private:
 
   State state_;
   gtsam::Key internal_key_;
+  // Marginal covariance of the pose in state_, in nav_msgs/Odometry layout. Zero if unavailable.
+  std::array<double, 36> pose_covariance_{};
 
 #if SMOOTHER_IFL
   std::unique_ptr<gtsam::IncrementalFixedLagSmoother> smoother_;
@@ -209,6 +211,7 @@ private:
     const DeclarationResult result);
   std::vector<double> getSmootherTimestampsNoLock();
   void updateStateToKeyTs(const gtsam::Key key, const double ts);
+  void updatePoseCovariance(const gtsam::Key key, const gtsam::Pose3 & pose);
   void publishStateEstimate(const gtsam::NavState & nav_state, const double ts);
   void publishResults();
   void publishMode(const uint8_t mode);

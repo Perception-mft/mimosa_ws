@@ -160,6 +160,7 @@ class DecodedPose:
     timestamp: float
     position: np.ndarray
     quaternion: np.ndarray
+    covariance: np.ndarray  # (6, 6): x, y, z, rx, ry, rz in the header frame
 
 
 @dataclass
@@ -187,6 +188,7 @@ class PoseSeries:
     position: np.ndarray
     quaternion: np.ndarray
     rpy_deg: np.ndarray
+    covariance: np.ndarray
 
     def __len__(self) -> int:
         return len(self.time)
@@ -433,12 +435,13 @@ def decode_odometry(payload: bytes, bag_timestamp_ns: int) -> DecodedPose:
     reader.string()  # child_frame_id
     position = np.asarray([reader.float64() for _ in range(3)])
     quaternion = np.asarray([reader.float64() for _ in range(4)])
+    covariance = np.asarray([reader.float64() for _ in range(36)]).reshape(6, 6)
     timestamp = (
         bag_timestamp_ns * 1e-9
         if seconds == 0 and nanoseconds == 0
         else float(seconds) + float(nanoseconds) * 1e-9
     )
-    return DecodedPose(timestamp, position, quaternion)
+    return DecodedPose(timestamp, position, quaternion, covariance)
 
 
 def _header_timestamp(reader: "CdrReader", bag_timestamp_ns: int) -> float:
@@ -651,7 +654,11 @@ def records_to_series(records: List[DecodedState]) -> StateSeries:
 def records_to_pose_series(records: List[DecodedPose]) -> PoseSeries:
     if not records:
         return PoseSeries(
-            np.empty(0), np.empty((0, 3)), np.empty((0, 4)), np.empty((0, 3))
+            np.empty(0),
+            np.empty((0, 3)),
+            np.empty((0, 4)),
+            np.empty((0, 3)),
+            np.empty((0, 6, 6)),
         )
     records.sort(key=lambda item: item.timestamp)
     quaternions = np.asarray([item.quaternion for item in records])
@@ -662,6 +669,7 @@ def records_to_pose_series(records: List[DecodedPose]) -> PoseSeries:
         position=np.asarray([item.position for item in records]),
         quaternion=quaternions,
         rpy_deg=rpy,
+        covariance=np.asarray([item.covariance for item in records]),
     )
 
 
@@ -995,6 +1003,35 @@ def output_marker_kwargs(
         ],
         "hovertemplate": "%{y:.4g} (update: %{customdata})<extra>%{fullData.name}</extra>",
     }
+
+
+def pose_sigmas(series: PoseSeries, rotation: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """1-sigma of position [m] (axes rotated by `rotation`) and of roll/pitch/yaw [deg].
+
+    Samples without a covariance (all zero) are NaN.
+    """
+    position = np.full((len(series), 3), np.nan)
+    orientation = np.full((len(series), 3), np.nan)
+    for index, (covariance, rpy) in enumerate(zip(series.covariance, series.rpy_deg)):
+        if not np.any(covariance):
+            continue
+        aligned = rotation @ covariance[:3, :3] @ rotation.T
+        position[index] = np.sqrt(np.maximum(np.diag(aligned), 0.0))
+        _, pitch, yaw = np.deg2rad(rpy)
+        if abs(math.cos(pitch)) < 1.0e-6:
+            continue
+        # Columns: the fixed-frame rotation axes of the roll, pitch and yaw rates.
+        axes = np.array(
+            [
+                [math.cos(yaw) * math.cos(pitch), -math.sin(yaw), 0.0],
+                [math.sin(yaw) * math.cos(pitch), math.cos(yaw), 0.0],
+                [-math.sin(pitch), 0.0, 1.0],
+            ]
+        )
+        to_rpy = np.linalg.inv(axes)
+        angles = to_rpy @ covariance[3:, 3:] @ to_rpy.T
+        orientation[index] = np.rad2deg(np.sqrt(np.maximum(np.diag(angles), 0.0)))
+    return position, orientation
 
 
 def gps_component_figure(
@@ -1456,6 +1493,123 @@ def gps_trajectory_figure(
     return figure
 
 
+def match_updates(
+    prior: StateSeries, updated: StateSeries, max_time_difference: float = 1.0e-3
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Pair each updated state with its pre-update state (same graph key and stamp).
+
+    Updates that reused an older graph key have no prior at their stamp and are skipped.
+    """
+    by_key: Dict[int, List[int]] = {}
+    for index, key in enumerate(prior.state_index):
+        by_key.setdefault(int(key), []).append(index)
+    pairs = []
+    for index, (key, time) in enumerate(zip(updated.state_index, updated.time)):
+        candidates = by_key.get(int(key))
+        if not candidates:
+            continue
+        best = min(candidates, key=lambda item: abs(prior.time[item] - time))
+        if abs(prior.time[best] - time) <= max_time_difference:
+            pairs.append((best, index))
+    matches = np.asarray(pairs, dtype=int).reshape(-1, 2)
+    return matches[:, 0], matches[:, 1]
+
+
+def update_residual_figure(
+    title: str,
+    labels: Sequence[str],
+    unit: str,
+    traces: Sequence[Tuple[str, np.ndarray, np.ndarray, str]],
+    mode_spans: Optional[List[Tuple[float, float, int]]] = None,
+    sigma: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+) -> go.Figure:
+    """One row per component; each trace is (name, time, values, color).
+
+    sigma is (time, 1-sigma per component), drawn as +/-1, 2 and 3 sigma bounds.
+    """
+    figure = make_subplots(
+        rows=len(labels),
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.07,
+        subplot_titles=tuple(labels),
+    )
+    for component, label in enumerate(labels):
+        for name, time, values, color in traces:
+            figure.add_trace(
+                go.Scattergl(
+                    x=time,
+                    y=values[:, component],
+                    name=name,
+                    legendgroup=name,
+                    showlegend=component == 0,
+                    marker={"color": color},
+                    line={"color": color},
+                ),
+                row=component + 1,
+                col=1,
+            )
+        figure.update_yaxes(title_text=f"{label} [{unit}]", row=component + 1, col=1)
+    figure.update_xaxes(title_text="Time from first sample [s]", row=len(labels), col=1)
+    figure.update_layout(
+        title=title,
+        height=900,
+        hovermode="x unified",
+        template="plotly_white",
+    )
+    add_mode_background(figure, mode_spans)
+    add_sample_markers(figure)
+    # Added after the common marker styling so that the bounds stay thin dashed lines.
+    if sigma is not None and np.isfinite(sigma[1]).any():
+        # Only 3 sigma is shown initially; the others are enabled from the legend.
+        levels = ((3, "#d62728", True), (2, "#ff7f0e", "legendonly"), (1, "#2ca02c", "legendonly"))
+        for component in range(len(labels)):
+            for level, color, visible in levels:
+                for sign in (1.0, -1.0):
+                    figure.add_trace(
+                        go.Scattergl(
+                            x=sigma[0],
+                            y=sign * level * sigma[1][:, component],
+                            name=f"Mimosa \u00b1{level}\u03c3",
+                            legendgroup=f"sigma{level}",
+                            showlegend=component == 0 and sign > 0.0,
+                            visible=visible,
+                            mode="lines",
+                            line={"width": 1, "dash": "dash", "color": color},
+                        ),
+                        row=component + 1,
+                        col=1,
+                    )
+    return figure
+
+
+def sigma_coverage_rows(
+    quantity: str, labels: Sequence[str], difference: np.ndarray, sigma: np.ndarray
+) -> List[Tuple[str, str]]:
+    """Summary rows: share of differences within 1, 2 and 3 sigma, per component."""
+    rows = []
+    for level, gaussian in ((1, "68.3"), (2, "95.4"), (3, "99.7")):
+        values = []
+        for component, label in enumerate(labels):
+            valid = np.isfinite(sigma[:, component]) & np.isfinite(difference[:, component])
+            if not valid.any():
+                values.append(f"{label}=n/a")
+                continue
+            inside = np.abs(difference[valid, component]) <= level * sigma[valid, component]
+            values.append(
+                f"{label}={100.0 * np.mean(inside):.1f}% "
+                f"({np.count_nonzero(inside)}/{len(inside)})"
+            )
+        rows.append(
+            (
+                f"{quantity} GT update - GTSAM update within \u00b1{level}\u03c3 "
+                f"(Gaussian: {gaussian}%)",
+                ", ".join(values),
+            )
+        )
+    return rows
+
+
 def wrapped_angle_difference_deg(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     return (first - second + 180.0) % 360.0 - 180.0
 
@@ -1627,6 +1781,7 @@ def summary_html(
     gps_alignment: str,
     output_gt_position_error: np.ndarray,
     output_gt_orientation_error: np.ndarray,
+    sigma_rows: Sequence[Tuple[str, str]] = (),
 ) -> str:
     def metric(values: np.ndarray, operation, fallback: str = "n/a") -> str:
         return fallback if values.size == 0 else f"{operation(values):.6g}"
@@ -1740,6 +1895,7 @@ def summary_html(
             metric(np.abs(output_gt_orientation_error), np.max) + " deg",
         ),
     ]
+    rows.extend(sigma_rows)
     return "<table>" + "".join(
         f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
         for label, value in rows
@@ -1902,6 +2058,100 @@ def write_report(
         mimosa_output.rpy_deg[output_matches], imu.rpy_deg[imu_output_matches]
     )
 
+    # Per-update corrections. The GT update is the correction ground truth asks for over
+    # the same step: GT motion minus predicted motion, both since the previous update.
+    # This cancels the drift accumulated before the step.
+    prior_matches, updated_matches = match_updates(imu, lidar)
+    update_time = lidar.time[updated_matches] - start_time
+    update_position_residual = (
+        lidar_position_aligned[updated_matches] - imu_position_aligned[prior_matches]
+    )
+    update_orientation_residual = wrapped_angle_difference_deg(
+        lidar.rpy_deg[updated_matches], imu.rpy_deg[prior_matches]
+    )
+    # A step needs the previous update to be the state its prediction started from.
+    steps = np.flatnonzero(np.diff(prior_matches) == 1) + 1
+    gt_found, gt_indices = nearest_matches(awsim.time, lidar.time, max_time_difference)
+    gt_of_update = np.full(len(lidar), -1)
+    gt_of_update[gt_found] = gt_indices
+    steps = steps[
+        (gt_of_update[updated_matches[steps]] >= 0)
+        & (gt_of_update[updated_matches[steps - 1]] >= 0)
+    ]
+    current = updated_matches[steps]
+    previous = updated_matches[steps - 1]
+    prior = prior_matches[steps]
+    gt_current = gt_of_update[current]
+    gt_previous = gt_of_update[previous]
+    gt_position_update = (
+        awsim_position_aligned[gt_current] - awsim_position_aligned[gt_previous]
+    ) - (imu_position_aligned[prior] - lidar_position_aligned[previous])
+    gt_orientation_update = wrapped_angle_difference_deg(
+        wrapped_angle_difference_deg(awsim.rpy_deg[gt_current], awsim.rpy_deg[gt_previous]),
+        wrapped_angle_difference_deg(imu.rpy_deg[prior], lidar.rpy_deg[previous]),
+    )
+    position_difference = gt_position_update - update_position_residual[steps]
+    orientation_difference = wrapped_angle_difference_deg(
+        gt_orientation_update, update_orientation_residual[steps]
+    )
+    # Covariance at each update. Several output samples can share the update stamp; the
+    # last one published is the one after the correction.
+    position_sigma, orientation_sigma = pose_sigmas(mimosa_output, rotation)
+    last = np.searchsorted(mimosa_output.time, lidar.time[current] + 1.0e-6, side="right") - 1
+    has_output = last >= 0
+    has_output[has_output] = (
+        np.abs(mimosa_output.time[last[has_output]] - lidar.time[current][has_output])
+        <= 1.0e-3
+    )
+    sigma_time = update_time[steps][has_output]
+    residual_figures = []
+    sigma_rows: List[Tuple[str, str]] = []
+    for quantity, labels, unit, update_residual, gt_update, difference, sigma in (
+        (
+            "Position",
+            ("x", "y", "z"),
+            "m",
+            update_position_residual,
+            gt_position_update,
+            position_difference,
+            position_sigma[last[has_output]],
+        ),
+        (
+            "Orientation",
+            ("Roll", "Pitch", "Yaw"),
+            "deg",
+            update_orientation_residual,
+            gt_orientation_update,
+            orientation_difference,
+            orientation_sigma[last[has_output]],
+        ),
+    ):
+        if len(update_time) == 0:
+            break
+        sigma_rows.extend(sigma_coverage_rows(quantity, labels, difference[has_output], sigma))
+        residual_figures.append(
+            update_residual_figure(
+                f"{quantity} correction per LiDAR update: GTSAM and ground truth",
+                labels,
+                unit,
+                (
+                    ("GTSAM update", update_time, update_residual, "#1f77b4"),
+                    ("GT update", update_time[steps], gt_update, "#d62728"),
+                ),
+                mode_spans,
+            )
+        )
+        residual_figures.append(
+            update_residual_figure(
+                f"{quantity} difference per LiDAR update: GT update - GTSAM update",
+                labels,
+                unit,
+                (("GT update - GTSAM update", update_time[steps], difference, "#9467bd"),),
+                mode_spans,
+                (sigma_time, sigma),
+            )
+        )
+
     imu_position_aligned = zero_at_first_position(imu_position_aligned)
     raw_imu_integrated_position = zero_at_first_position(raw_imu_integrated_position)
     lidar_position_aligned = zero_at_first_position(lidar_position_aligned)
@@ -2042,6 +2292,8 @@ def write_report(
             )
         )
 
+    figures.extend(residual_figures)
+
     if len(status) > 0:
         figures.append(sensor_connection_figure(status_time, status.sensor_connected))
     if len(status) > 0 and len(mimosa_output) > 0:
@@ -2099,6 +2351,7 @@ def write_report(
         gps_alignment,
         output_gt_position_error,
         output_gt_orientation_error,
+        sigma_rows,
     )
     document = f"""<!doctype html>
 <html lang="en">
@@ -2140,6 +2393,17 @@ def write_report(
   body-frame deltas, anchored to its first recorded orientation; they do not derive increments by
   subtracting absolute states. Each error subplot also includes AWSIM ground truth minus the IMU
   cumsum and AWSIM ground truth minus the LiDAR cumsum.</p>
+  <p class="note">The per-update correction figures have one sample per GTSAM LiDAR update, paired
+  with the IMU-predicted state of the same graph key and timestamp. The GTSAM update is the state
+  after optimization minus the predicted state. The GT update is the AWSIM motion since the previous
+  update minus the predicted motion since that update's optimized state, so a perfect correction of
+  the step would make the two equal. The difference figures show the GT update minus the GTSAM
+  update. Angles are roll/pitch/yaw differences.</p>
+  <p class="note">The dashed lines on the difference figures are &plusmn;1, 2 and 3&sigma; from the
+  Mimosa odometry covariance at each update; only 3&sigma; is shown until the others are enabled
+  from the legend. The difference is the change in error over one step, while
+  the covariance is the uncertainty of the whole pose, so the lines are a scale reference and not a
+  consistency test.</p>
   <h2>Summary</h2>
   {summary}
   {''.join(fragments)}
