@@ -29,6 +29,43 @@ PROFILE_CONFIGS = {
 }
 
 
+def _adapt_hardware(config):
+    """Translate the list-based hardware params into the flat per-sensor keys MIMOSA reads.
+
+    New format: ``lidars``/``radars``/``cameras`` are lists of sensors (each with ``name``,
+    ``topic``, ``T_B_S``, ...), ``gnss``/``gt`` are single sensors, and ``platform`` may carry
+    extra fields such as ``center_of_gravity``. MIMOSA currently consumes the first lidar and
+    first radar; the remaining sensors are ignored here. Legacy singular ``lidar``/``radar``
+    sections are passed through untouched.
+    """
+    config = dict(config)
+    for plural, singular in (("lidars", "lidar"), ("radars", "radar")):
+        sensors = config.pop(plural, None) or []
+        if sensors:
+            if len(sensors) > 1:
+                print(
+                    f"[mimosa.launch] {len(sensors)} {plural} configured; "
+                    f"using '{sensors[0].get('name', 0)}' only"
+                )
+            primary = {key: value for key, value in sensors[0].items() if key != "name"}
+            config[singular] = {**(config.get(singular) or {}), **primary}
+    # Sensors MIMOSA does not consume (yet) must not become ROS parameters.
+    for unused in ("cameras", "gnss", "gt"):
+        config.pop(unused, None)
+    return _floatify(config)
+
+
+def _floatify(value):
+    """Hardware numeric vectors (poses, sizes) are double arrays; YAML ints would break them."""
+    if isinstance(value, dict):
+        return {key: _floatify(item) for key, item in value.items()}
+    if isinstance(value, list) and value and all(
+        isinstance(item, (int, float)) and not isinstance(item, bool) for item in value
+    ):
+        return [float(item) for item in value]
+    return value
+
+
 def _flatten(value, prefix=""):
     result = {}
     for key, item in value.items():
@@ -58,7 +95,7 @@ def _launch(context):
     params = {}
     for config_file in PROFILE_CONFIGS.get(profile, ("params.yaml",)):
         with open(os.path.join(profile_dir, config_file), encoding="utf-8") as stream:
-            params.update(_flatten(yaml.safe_load(stream)))
+            params.update(_flatten(_adapt_hardware(yaml.safe_load(stream) or {})))
 
     with open(os.path.join(share, "model", "m113.urdf"), encoding="utf-8") as stream:
         robot_description = stream.read()
@@ -169,8 +206,8 @@ def generate_launch_description():
         DeclareLaunchArgument("config_override", default_value=""),
         DeclareLaunchArgument("imu_error", default_value="true"),
         DeclareLaunchArgument("imu_error_profile", default_value="MS3025"),
-        DeclareLaunchArgument("imu_error_input_topic", default_value="/sensing/imu/imu_raw"),
-        DeclareLaunchArgument("imu_error_output_topic", default_value="/sensing/imu/imu_error"),
+        DeclareLaunchArgument("imu_error_input_topic", default_value="/awsim/sensing/imu/data"),
+        DeclareLaunchArgument("imu_error_output_topic", default_value="/awsim/sensing/imu/error"),
         DeclareLaunchArgument("imu_topic", default_value=""),
         DeclareLaunchArgument("lidar_topic", default_value=""),
         DeclareLaunchArgument("radar_topic", default_value=""),
