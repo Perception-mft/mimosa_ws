@@ -49,12 +49,15 @@ Manager::Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager)
     "/mast/navigation/mode", rclcpp::QoS(1).reliable().transient_local());
   publishMode(uas_msgs::msg::ModeEnum::INITIALIZATION);
 
+#ifndef NDEBUG
+  // Debug builds only (NDEBUG undefined): status publishing is compiled out otherwise.
   // Latched system status, republished periodically so sensor connection timeouts are reported.
   pub_status_ = pnh.create_publisher<uas_msgs::msg::SystemStatus>(
     "/mast/navigation/status", rclcpp::QoS(1).reliable().transient_local());
   status_timer_ = pnh.create_wall_timer(
     std::chrono::duration<double>(1.0 / config_.status_publish_rate), [this]() { publishStatus(); });
   publishStatus();
+#endif
 
   imu_manager_->setMeasurementCallback([this](const double ts) { handleImuMeasurement(ts); });
   imu_manager_->setPropagationCallback(
@@ -79,18 +82,22 @@ void Manager::reportSensorMessage(const std::string & sensor_type, const double 
 {
   const int idx = sensorIndex(sensor_type);
   if (idx < 0) return;
-  std::lock_guard<std::mutex> lock(status_mutex_);
-  sensor_status_[idx].received = true;
-  sensor_status_[idx].last_rx = clock_->now();
-  sensor_status_[idx].last_stamp = stamp;
-  // IMU propagation keeps navigation alive between corrections.
-  if (idx == uas_msgs::msg::SensorTypeEnum::IMU && init_finished_) {
-    last_nav_update_rx_ = sensor_status_[idx].last_rx;
-    if (!correction_pending_) {
-      last_update_source_ = static_cast<uint8_t>(idx);
-      last_update_stamp_ = stamp;
+  {
+    std::lock_guard<std::mutex> lock(status_mutex_);
+    sensor_status_[idx].received = true;
+    sensor_status_[idx].last_rx = clock_->now();
+    sensor_status_[idx].last_stamp = stamp;
+    // IMU propagation keeps navigation alive between corrections.
+    if (idx == uas_msgs::msg::SensorTypeEnum::IMU && init_finished_) {
+      last_nav_update_rx_ = sensor_status_[idx].last_rx;
+      if (!correction_pending_) {
+        last_update_source_ = static_cast<uint8_t>(idx);
+        last_update_stamp_ = stamp;
+      }
     }
   }
+  // Publish on every sensor message (null in non-debug builds).
+  if (pub_status_) publishStatus();
 }
 
 void Manager::reportGraphCorrection(const std::string & sensor_type)
@@ -105,6 +112,7 @@ void Manager::reportGraphCorrection(const std::string & sensor_type)
     // Held until the next (fixed-rate) status message so the correction is not lost.
     correction_pending_ = true;
   }
+  if (pub_status_) publishStatus();
 }
 
 void Manager::publishStatus()
