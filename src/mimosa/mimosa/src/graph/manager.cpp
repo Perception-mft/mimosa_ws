@@ -49,8 +49,8 @@ Manager::Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager)
     "/mast/navigation/mode", rclcpp::QoS(1).reliable().transient_local());
   publishMode(uas_msgs::msg::ModeEnum::INITIALIZATION);
 
-#ifndef NDEBUG
-  // Debug builds only (NDEBUG undefined): status publishing is compiled out otherwise.
+#ifdef MIMOSA_VERBOSE
+  // Verbose builds only (-DMIMOSA_VERBOSE=ON): status publishing is compiled out otherwise.
   // Latched system status, republished periodically so sensor connection timeouts are reported.
   pub_status_ = pnh.create_publisher<uas_msgs::msg::SystemStatus>(
     "/mast/navigation/status", rclcpp::QoS(1).reliable().transient_local());
@@ -96,7 +96,7 @@ void Manager::reportSensorMessage(const std::string & sensor_type, const double 
       }
     }
   }
-  // Publish on every sensor message (null in non-debug builds).
+  // Publish on every sensor message (null in non-verbose builds).
   if (pub_status_) publishStatus();
 }
 

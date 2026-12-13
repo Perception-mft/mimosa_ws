@@ -187,6 +187,8 @@ class PoseSeries:
     position: np.ndarray
     quaternion: np.ndarray
     rpy_deg: np.ndarray
+    # Stamp of the late graph correction that first takes effect at this sample, else NaN.
+    correction_stamp: Optional[np.ndarray] = None
 
     def __len__(self) -> int:
         return len(self.time)
@@ -665,6 +667,33 @@ def records_to_pose_series(records: List[DecodedPose]) -> PoseSeries:
     )
 
 
+def records_to_realtime_pose_series(records: List[DecodedPose]) -> PoseSeries:
+    """Odometry as it was available in real time. records must be in arrival order.
+
+    A LiDAR/radar graph correction is published only after it has been computed, but is
+    stamped with the time of its scan, which is older than the IMU-propagated odometry
+    already published. Plotted at that stamp it would appear before it actually happened.
+    Such late messages are dropped and their stamp is attached to the next in-order
+    sample, the first one that includes the correction.
+    """
+    kept: List[DecodedPose] = []
+    correction_stamps: List[float] = []
+    latest = -math.inf
+    pending = math.nan
+    for item in records:
+        if item.timestamp <= latest:
+            pending = item.timestamp
+            continue
+        latest = item.timestamp
+        kept.append(item)
+        correction_stamps.append(pending)
+        pending = math.nan
+    # kept is already strictly increasing, so the sort below does not reorder it.
+    series = records_to_pose_series(kept)
+    series.correction_stamp = np.asarray(correction_stamps)
+    return series
+
+
 def records_to_imu_series(records: List[DecodedImu]) -> ImuSeries:
     if not records:
         return ImuSeries(
@@ -908,7 +937,7 @@ def read_bag(
         states,
         records_to_imu_series(records[raw_imu_topic]),
         records_to_gps_series(records[gps_topic]),
-        records_to_pose_series(records[odometry_topic]),
+        records_to_realtime_pose_series(records[odometry_topic]),
         records_to_pose_series(records[awsim_topic]),
         records_to_mode_series(records[mode_topic], first_valid_time),
         records_to_status_series(records[status_topic]),
@@ -1800,6 +1829,13 @@ def write_report(
     )
     mode_spans = mode_segments(mode_time, mode.mode, plot_end_time)
     output_sources = update_source_per_sample(mimosa_output.time, status)
+    if mimosa_output.correction_stamp is not None:
+        # Color the sample where a late correction takes effect by the correcting sensor.
+        correction_sources = update_source_per_sample(mimosa_output.correction_stamp, status)
+        output_sources = np.where(correction_sources > 0, correction_sources, output_sources)
+        # The status topic may not report corrections; match their stamps to LiDAR states.
+        lidar_corrections, _ = nearest_matches(lidar.time, mimosa_output.correction_stamp, 1.0e-6)
+        output_sources[lidar_corrections] = 1
 
     raw_imu_initial_pose_source = "the report origin with identity orientation"
     raw_imu_initial_position = np.zeros(3)
@@ -2119,6 +2155,7 @@ def write_report(
 <body>
   <h1>Mimosa IMU/LiDAR/output/GPS/AWSIM comparison</h1>
   <p class="note">Mimosa output samples (including the Mimosa error traces) are colored by update source (mode/status stamps were shifted by {-clock_offset:+.3f} s from the node clock to the sensor clock): <span style="color:{SENSOR_COLORS[0]}">IMU</span>, <span style="color:{SENSOR_COLORS[1]}">LiDAR</span>, <span style="color:{SENSOR_COLORS[2]}">radar</span>, <span style="color:{SENSOR_COLORS[-1]}">unknown</span>.</p>
+  <p class="note">Mimosa output is shown as it was available in real time: a LiDAR/radar correction appears at the first output sample that includes it, not at the older timestamp of its scan.</p>
   <p class="note">The AWSIM odometry stream is already expressed in ROS coordinates with Z-up.
   Mimosa and AWSIM positions are aligned independently to GPS using {gps_alignment.upper()}.
   The raw IMU pose trace is dead reckoned from angular velocity and linear acceleration. The
