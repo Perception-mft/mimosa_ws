@@ -1515,14 +1515,44 @@ def gps_trajectory_figure(
                 ),
             )
         )
+    positions = np.vstack((output_position, gps_position, awsim_position))
+    positions = positions[np.isfinite(positions).all(axis=1)]
+
+    # Look from the side of the (0, 0, 0) start point out along the path.
+    middle = (
+        (positions.min(axis=0) + positions.max(axis=0)) / 2.0
+        if len(positions)
+        else np.zeros(3)
+    )
+    toward_origin = -middle[:2]
+    length = np.linalg.norm(toward_origin)
+    toward_origin = (
+        toward_origin / length if length > 0.0 else np.array([0.0, -1.0])
+    )
+    eye = {
+        "x": float(2.3 * toward_origin[0]),
+        "y": float(2.3 * toward_origin[1]),
+        "z": 1.2,
+    }
+
+    # Box sides proportional to the data extents, i.e. true scale. The longest side
+    # is fixed so that the camera distance frames every run alike.
+    spans = np.ptp(positions, axis=0) if len(positions) else np.ones(3)
+    ratios = np.maximum(spans / max(spans.max(), 1e-9), 0.02) * 2.0
+
+    figure.update_traces(line_width=5)
     figure.update_layout(
         title="Aligned 3D trajectories",
-        height=1000,
+        height=800,
         template="plotly_white",
         scene={
             "xaxis_title": "East [m]",
             "yaxis": {"title": "North [m]", "exponentformat": "power"},
-            "zaxis_title": "Up [m]",
+            "zaxis": {"title": "Up [m]", "nticks": 3},
+            # One metre has the same length on every axis.
+            "aspectmode": "manual",
+            "aspectratio": dict(zip("xyz", ratios.tolist())),
+            "camera": {"eye": eye, "center": {"x": 0.0, "y": 0.0, "z": -0.35}},
         },
     )
     add_sample_markers(figure)
@@ -1536,10 +1566,13 @@ def update_residual_figure(
     traces: Sequence[Tuple[str, np.ndarray, np.ndarray, str]],
     mode_spans: Optional[List[Tuple[float, float, int]]] = None,
     sigma: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    initial_sigma: Optional[Tuple[float, np.ndarray]] = None,
 ) -> go.Figure:
     """One row per component; each trace is (name, time, values, color).
 
     sigma is (time, 1-sigma per component), drawn as +/-1 and 3 sigma bounds.
+    initial_sigma is (time, 1-sigma per component) of the state before any LiDAR
+    update; the bounds start from it.
     """
     figure = make_subplots(
         rows=len(labels),
@@ -1594,7 +1627,58 @@ def update_residual_figure(
                         row=component + 1,
                         col=1,
                     )
+        if initial_sigma is not None:
+            add_initial_sigma(figure, labels, unit, traces, sigma, initial_sigma)
     return figure
+
+
+def add_initial_sigma(
+    figure: go.Figure,
+    labels: Sequence[str],
+    unit: str,
+    traces: Sequence[Tuple[str, np.ndarray, np.ndarray, str]],
+    sigma: Tuple[np.ndarray, np.ndarray],
+    initial_sigma: Tuple[float, np.ndarray],
+) -> None:
+    """Start the bounds at the prior without letting it flatten the errors."""
+    time, initial = initial_sigma
+    for component in range(len(labels)):
+        row = component + 1
+        # The default range covers the data after the prior; Autoscale shows the prior.
+        values = [np.abs(trace[2][:, component]) for trace in traces]
+        values.append(3.0 * sigma[1][:, component])
+        limit = 1.1 * np.nanmax(np.concatenate(values))
+        figure.update_yaxes(range=[-limit, limit], row=row, col=1)
+        for sign in (1.0, -1.0):
+            figure.add_trace(
+                go.Scattergl(
+                    x=[time, sigma[0][0]],
+                    y=sign * 3.0 * np.array([initial[component], sigma[1][0, component]]),
+                    name="Initial state \u00b13\u03c3",
+                    legendgroup="initial",
+                    showlegend=component == 0 and sign > 0.0,
+                    mode="lines+markers",
+                    line={"width": 1, "dash": "dot", "color": "#d62728"},
+                    marker={"symbol": "diamond", "size": [9, 0]},
+                ),
+                row=row,
+                col=1,
+            )
+        figure.add_annotation(
+            x=0.01,
+            xref="x domain",
+            y=0.98,
+            yref="y domain",
+            text=(
+                f"Initial state: \u03c3 = {initial[component]:.3g} {unit}, "
+                f"3\u03c3 = \u00b1{3.0 * initial[component]:.3g} {unit}"
+            ),
+            showarrow=False,
+            xanchor="left",
+            yanchor="top",
+            row=row,
+            col=1,
+        )
 
 
 def wrapped_angle_difference_deg(first: np.ndarray, second: np.ndarray) -> np.ndarray:
@@ -1969,6 +2053,14 @@ def write_report(
         state_orientation_error = wrapped_angle_difference_deg(
             awsim.rpy_deg[gt_state], lidar.rpy_deg[state_matches]
         )
+        # The first recorded covariance is the prior if it precedes the first LiDAR update.
+        initial_orientation_sigma = None
+        known = np.flatnonzero(np.isfinite(orientation_sigma).all(axis=1))
+        if len(known) and pose_time[known[0]] < lidar.time[state_matches[0]] - 1.0e-3:
+            initial_orientation_sigma = (
+                pose_time[known[0]] - start_time,
+                orientation_sigma[known[0]],
+            )
         for quantity, labels, unit, error, sigma in (
             ("Position", ("x", "y", "z"), "m", state_position_error, position_sigma),
             (
@@ -1988,6 +2080,7 @@ def write_report(
                     (("GT - GTSAM state", state_time, error, "#8c564b"),),
                     mode_spans,
                     (state_time[state_has_sigma], sigma),
+                    initial_orientation_sigma if quantity == "Orientation" else None,
                 )
             )
 
@@ -2254,7 +2347,9 @@ def write_report(
   <p class="note">The GT - GTSAM state figures show the error of the optimized state itself at each
   LiDAR update. Position errors are relative to the first matched update, so that error is zero there
   by construction. The dashed lines are &plusmn;1 and 3&sigma; from the Mimosa odometry covariance at
-  each update; only 3&sigma; is shown until 1&sigma; is enabled from the legend.</p>
+  each update; only 3&sigma; is shown until 1&sigma; is enabled from the legend. In the orientation
+  figure the dotted line starts at the 3&sigma; of the initial state, before any LiDAR update; it is
+  off scale by default, so use Autoscale to see it.</p>
   </details>
   {''.join(fragments)}
   </main>

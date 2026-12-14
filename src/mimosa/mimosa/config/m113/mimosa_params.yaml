@@ -54,8 +54,8 @@ graph:
       cache_linearized_factors: true
       enable_detailed_results: false
       enable_partial_relinearization_check: true
-      initial_position_sigma: 0.01
-      initial_rotation_yaw_sigma_deg: 1.0e-6
+      initial_position_sigma: 5.0 # m, applies to x, y, z
+      initial_rotation_yaw_sigma_deg: 3.0
       initial_rotation_pitch_roll_sigma_deg: 10.0 # 10.0 # if gravity_aligned_initialization is true, then this should be set to 10.0
       initial_velocity_sigma: 0.1
       initial_bias_acc_sigma: 1.0e-1
@@ -107,7 +107,7 @@ lidar:
       num_corres_points: 5
       max_corres_distance: 1.0
       plane_validity_distance: 0.07
-      lidar_point_noise_std_dev: 0.07
+      lidar_point_noise_std_dev: 0.2
       use_huber: true
       huber_threshold: 1.345
       voxel_size: 1.0
@@ -119,9 +119,9 @@ lidar:
       max_num_iterations: 50
       convergence_criterion: 0.0001
       max_num_threads: 0
-      deskew: true
-      lidar_pose_translation_std_dev: 0.3
-      lidar_pose_rotation_std_dev_deg: 0.7
+      deskew: false
+      lidar_pose_translation_std_dev: 0.2
+      lidar_pose_rotation_std_dev_deg: 0.3
       lidar_information_weight: 1.0
       reg_4_dof: false
       project_on_degneneracy: false
