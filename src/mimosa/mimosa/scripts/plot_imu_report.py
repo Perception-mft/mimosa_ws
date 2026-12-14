@@ -23,6 +23,13 @@ IMU_FLOAT64_COUNT = 37
 FLOAT64_BYTES = 8
 IMU_MSGTYPE = "sensor_msgs/msg/Imu"
 DEFAULT_TOPIC = "/lester/imu/data"
+DEFAULT_BIAS_TOPIC = "/mimosa_node/graph/debug"
+DEFAULT_LONG_TERM_BIAS_TOPIC = "/sensing/imu/imu_error_components/bias_long_term"
+# (title, unit, estimate field in GraphManagerDebug, injected field in Imu)
+BIAS_KINDS = (
+    ("Accelerometer", "m/s²", "acc_bias", "linear_acceleration"),
+    ("Gyroscope", "rad/s", "gyro_bias", "angular_velocity"),
+)
 AXES = "xyz"
 AXIS_COLORS = {"x": "#d62728", "y": "#2ca02c", "z": "#1f77b4"}
 MARKER_SIZE = 4
@@ -37,6 +44,8 @@ class ReportOptions:
     duration_s: float | None = None
     bins: int | None = None
     output: Path | None = None
+    bias_topic: str = DEFAULT_BIAS_TOPIC
+    long_term_bias_topic: str = DEFAULT_LONG_TERM_BIAS_TOPIC
 
     @property
     def output_path(self) -> Path:
@@ -57,6 +66,10 @@ class ReportOptions:
         parser.add_argument("--bins", type=int, help="number of histogram bins")
         parser.add_argument("-o", "--output", type=Path,
                             help="HTML path (default: <bag_dir>/<bag_name>_imu_report.html)")
+        parser.add_argument("--bias-topic", default=DEFAULT_BIAS_TOPIC,
+                            help="MIMOSA GraphManagerDebug topic with the estimated biases")
+        parser.add_argument("--long-term-bias-topic", default=DEFAULT_LONG_TERM_BIAS_TOPIC,
+                            help="Imu topic with the injected long-term bias")
         args = parser.parse_args()
         if not args.bag.exists():
             parser.error(f"bag path does not exist: {args.bag}")
@@ -67,7 +80,7 @@ class ReportOptions:
         if args.bins is not None and args.bins < 1:
             parser.error("--bins must be at least 1")
         return cls(args.bag, args.topic, args.start_time, args.duration,
-                   args.bins, args.output)
+                   args.bins, args.output, args.bias_topic, args.long_term_bias_topic)
 
 
 @dataclass
@@ -191,11 +204,47 @@ class ImuBagReader:
         return samples
 
 
+@dataclass
+class BiasSeries:
+    """Accelerometer and gyroscope bias vectors over header time."""
+
+    elapsed_s: np.ndarray
+    values: tuple[np.ndarray, np.ndarray]  # each (N, 3), ordered as BIAS_KINDS
+
+
+def read_bias(options: ReportOptions, topic: str, fields: tuple[str, str],
+              samples: ImuSamples) -> BiasSeries | None:
+    """Read bias vectors on the IMU time axis and window; None if there are none."""
+    # Same time origin as the IMU plots: the earliest IMU header stamp.
+    origin_ns = samples.timestamps_ns[0] - round(samples.elapsed_s[0] * SEC2NANOSEC)
+    rows = []
+    with AnyReader([options.bag]) as reader:
+        connections = [c for c in reader.connections if c.topic == topic]
+        if connections:
+            for connection, _, raw_data in reader.messages(connections=connections):
+                message = reader.deserialize(raw_data, connection.msgtype)
+                stamp = message.header.stamp
+                elapsed_s = (stamp.sec * SEC2NANOSEC + stamp.nanosec - origin_ns) * NANOSEC2SEC
+                if elapsed_s < options.start_time_s or (
+                        options.duration_s is not None
+                        and elapsed_s > options.start_time_s + options.duration_s):
+                    continue
+                rows.append([elapsed_s] + [getattr(getattr(message, name), axis)
+                                           for name in fields for axis in AXES])
+    if not rows:
+        warnings.warn(f"no bias messages on {topic!r} in the selected window", stacklevel=2)
+        return None
+    data = np.asarray(rows, dtype=np.float64)
+    data = data[np.argsort(data[:, 0], kind="stable")]
+    return BiasSeries(data[:, 0], (data[:, 1:4], data[:, 4:7]))
+
+
 class ImuReport:
     def __init__(self, options: ReportOptions):
         self.options = options
 
-    def build_figure(self, samples: ImuSamples):
+    def build_figure(self, samples: ImuSamples, estimate: BiasSeries | None = None,
+                     long_term: BiasSeries | None = None):
         try:
             import plotly.graph_objects as go
             from plotly.subplots import make_subplots
@@ -211,10 +260,19 @@ class ImuReport:
         ]
         titles += [title for axis in AXES.upper() for title in
                    (f"Linear acceleration {axis}", f"Angular velocity {axis}")]
+        rows = 8
+        if estimate is not None:
+            rows += 3
+            for axis_index, axis in enumerate(AXES):
+                for kind, (name, unit, _, _) in enumerate(BIAS_KINDS):
+                    value = ("not recorded" if long_term is None else
+                             f"{long_term.values[kind][:, axis_index].mean():+.4g} {unit}")
+                    titles.append(f"{name} bias {axis.upper()}<br>long-term bias: {value}")
+        height = 325 * rows
         figure = make_subplots(
-            rows=8, cols=2,
-            specs=[[{"colspan": 2}, None] for _ in range(5)] + [[{}, {}] for _ in range(3)],
-            subplot_titles=titles, vertical_spacing=0.045,
+            rows=rows, cols=2,
+            specs=[[{"colspan": 2}, None] for _ in range(5)] + [[{}, {}] for _ in range(rows - 5)],
+            subplot_titles=titles, vertical_spacing=117 / height,
         )
         rates_hz, intervals_ms, first_diff_ms, second_diff_ms = samples.timing_series()
         histogram_options = {} if self.options.bins is None else {"nbinsx": self.options.bins}
@@ -243,8 +301,22 @@ class ImuReport:
                     name=f"{name} {axis}"), row=row, col=col)
                 figure.update_yaxes(title_text=unit, row=row, col=col)
 
+        if estimate is not None:
+            for row, axis in enumerate(AXES, start=9):
+                for col, (_, unit, _, _) in enumerate(BIAS_KINDS, start=1):
+                    figure.add_trace(go.Scattergl(
+                        x=estimate.elapsed_s, y=estimate.values[col - 1][:, row - 9],
+                        mode="lines", line={"color": AXIS_COLORS[axis]},
+                        name="MIMOSA estimate"), row=row, col=col)
+                    if long_term is not None:
+                        figure.add_trace(go.Scattergl(
+                            x=long_term.elapsed_s, y=long_term.values[col - 1][:, row - 9],
+                            mode="lines", line={"color": "black", "dash": "dash"},
+                            name="Long-term bias"), row=row, col=col)
+                    figure.update_yaxes(title_text=unit, exponentformat="e", row=row, col=col)
+
         # x is the rate histogram; x2 is the first time axis.
-        for row in range(2, 9):
+        for row in range(2, rows + 1):
             for col in ((1, 2) if row >= 6 else (1,)):
                 figure.update_xaxes(matches="x2", title_text="Header time from earliest topic message [s]",
                                     row=row, col=col)
@@ -254,8 +326,10 @@ class ImuReport:
             title={"text": (
                 f"IMU report: {escape(self.options.bag.name)} — {escape(self.options.topic)}<br>"
                 f"<sup>{len(samples.timestamps_ns):,} messages | Selected header span: {header_span_s:.3f} s | "
-                f"header timestamps only<br>Nonpositive intervals omitted from rate plots: {invalid_rates}</sup>"), "x": 0.5},
-            height=2600, margin={"t": 130}, template="plotly_white",
+                f"header timestamps only<br>"
+                f"Bias plots: solid = MIMOSA estimate, dashed black = injected long-term bias<br>"
+                f"Nonpositive intervals omitted from rate plots: {invalid_rates}</sup>"), "x": 0.5},
+            height=height, margin={"t": 150}, template="plotly_white",
             hovermode="x unified", showlegend=False,
         )
         return figure
@@ -263,7 +337,12 @@ class ImuReport:
     def run(self) -> Path:
         samples = ImuBagReader(self.options).read()
         print("Building plots ...", flush=True)
-        figure = self.build_figure(samples)
+        estimate = read_bias(self.options, self.options.bias_topic,
+                             tuple(kind[2] for kind in BIAS_KINDS), samples)
+        long_term = None if estimate is None else read_bias(
+            self.options, self.options.long_term_bias_topic,
+            tuple(kind[3] for kind in BIAS_KINDS), samples)
+        figure = self.build_figure(samples, estimate, long_term)
         output = self.options.output_path
         output.parent.mkdir(parents=True, exist_ok=True)
         print(f"Writing HTML to {output.resolve()} ...", flush=True)
