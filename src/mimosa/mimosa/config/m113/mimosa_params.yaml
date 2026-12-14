@@ -21,10 +21,10 @@ imu:
     initial_yaw: simulation #configuration use initial_yaw_deg, or simulation to use the yaw from the simulation. If using simulation, then the initial yaw will be set to the yaw of the first IMU message received.
     initial_yaw_deg: 0.0
   preintegration:
-    acc_noise_density: 1.3333333333333334e-04 # 0.013886655606357616  # [ m / s^2 / sqrt(Hz) ]   ( accel "white noise" ) # Vectornav VN-100 0.0013886655606357616
-    acc_bias_random_walk: 8.944271909999159e-04 # [ m / s^3 / sqrt(Hz) ].  ( accel bias diffusion ) # Vectornav VN-100 8.538212723310593e-05
-    gyro_noise_density: 3.830457638419523e-04 # 5.4380545102010436e-04 # [ rad / s / sqrt(Hz) ]   ( gyro "white noise" ) # Vectornav VN-100 5.4380545102010436e-05
-    gyro_bias_random_walk: 1.4454351298437708e-05 # [ rad / s^2 / sqrt(Hz) ] ( gyro bias diffusion ) # Vectornav VN-100 1.6587925152480572e-06
+    acc_noise_density: 1.3333333333333334e-03 # 0.013886655606357616  # [ m / s^2 / sqrt(Hz) ]   ( accel "white noise" ) # Vectornav VN-100 0.0013886655606357616
+    acc_bias_random_walk: 8.944271909999159e-03 # [ m / s^3 / sqrt(Hz) ].  ( accel bias diffusion ) # Vectornav VN-100 8.538212723310593e-05
+    gyro_noise_density: 3.830457638419523e-03 # 5.4380545102010436e-04 # [ rad / s / sqrt(Hz) ]   ( gyro "white noise" ) # Vectornav VN-100 5.4380545102010436e-05
+    gyro_bias_random_walk: 1.4454351298437708e-04 # [ rad / s^2 / sqrt(Hz) ] ( gyro bias diffusion ) # Vectornav VN-100 1.6587925152480572e-06
     # Must be positive: zero makes the preintegrated IMU covariance singular.
     integration_sigma: 0.0001
     use_2nd_order_coriolis: false
@@ -50,7 +50,7 @@ graph:
       relinearize_skip: 1
       enable_relinearization: true
       evaluate_nonlinear_error: false
-      factorization: QR
+      factorization: CHOLESKY
       cache_linearized_factors: true
       enable_detailed_results: false
       enable_partial_relinearization_check: true
@@ -120,8 +120,8 @@ lidar:
       convergence_criterion: 0.0001
       max_num_threads: 0
       deskew: true
-      lidar_pose_translation_std_dev: 0.001
-      lidar_pose_rotation_std_dev_deg: 0.001
+      lidar_pose_translation_std_dev: 0.3
+      lidar_pose_rotation_std_dev_deg: 0.7
       lidar_information_weight: 1.0
       reg_4_dof: false
       project_on_degneneracy: false

@@ -22,6 +22,36 @@ namespace mimosa
 {
 namespace lidar
 {
+
+// Adds a minimum pose uncertainty to the linearized factor 0.5 * (x'Gx - 2x'g + f) and then scales it.
+// The first 6 variables of x are the source pose [rotation, translation]. An offset d with prior
+// N(0, diag(sigmas)^2) is added to that pose and marginalized out, so the information along any
+// direction cannot exceed 1 / sigma^2, while unconstrained directions stay unconstrained.
+template <int N>
+void applyPoseNoise(
+  Eigen::Matrix<double, N, N> & G, Eigen::Matrix<double, N, 1> & g, double & f,
+  const Eigen::Matrix<double, 6, 1> & sigmas, const double weight)
+{
+  if ((sigmas.array() > 0).any()) {
+    const auto D = sigmas.asDiagonal();
+    const Eigen::Matrix<double, 6, 6> S =
+      Eigen::Matrix<double, 6, 6>::Identity() + D * G.template topLeftCorner<6, 6>() * D;
+    const Eigen::LDLT<Eigen::Matrix<double, 6, 6>> ldlt(S);
+    const Eigen::Matrix<double, 6, N> DG = D * G.template topRows<6>();
+    const Eigen::Matrix<double, 6, 1> Dg = D * g.template head<6>();
+    const Eigen::Matrix<double, 6, 1> S_inv_Dg = ldlt.solve(Dg);
+
+    f -= Dg.dot(S_inv_Dg);
+    g -= DG.transpose() * S_inv_Dg;
+    G -= DG.transpose() * ldlt.solve(DG);
+    G = (0.5 * (G + G.transpose())).eval();
+  }
+
+  G *= weight;
+  g *= weight;
+  f *= weight;
+}
+
 class ICPFactor : public gtsam::NonlinearFactor
 {
   // This is a factor between one or two poses
@@ -456,10 +486,25 @@ public:
       localizability_rot_component_ += rot_comp;
     }
 
+    // The localizabilities and degeneracy infos above are of the point residuals alone. The pose noise
+    // and information weight only affect the factor that is handed to the optimizer
+    V6D pose_sigmas;
+    pose_sigmas.head<3>().setConstant(DEG2RAD(config_.lidar_pose_rotation_std_dev_deg));
+    pose_sigmas.tail<3>().setConstant(config_.lidar_pose_translation_std_dev);
+    const double weight = config_.lidar_information_weight;
+
     if (is_binary_) {
+      Eigen::Matrix<double, 12, 12> information;
+      information << J_source_T_J_source, J_source_T_J_target, J_source_T_J_target.transpose(),
+        J_target_T_J_target;
+      Eigen::Matrix<double, 12, 1> g;
+      g << -J_source_T_b, -J_target_T_b;
+      applyPoseNoise<12>(information, g, f, pose_sigmas, weight);
+
       return std::make_shared<gtsam::HessianFactor>(
-        keys()[0], keys()[1], J_source_T_J_source, J_source_T_J_target, -J_source_T_b,
-        J_target_T_J_target, -J_target_T_b, f);
+        keys()[0], keys()[1], information.topLeftCorner<6, 6>(),
+        information.topRightCorner<6, 6>(), g.head<6>(), information.bottomRightCorner<6, 6>(),
+        g.tail<6>(), f);
     } else {
       if (config_.reg_4_dof) {
         // Project the matrices
@@ -556,8 +601,11 @@ public:
         }
       }
 
-      return std::make_shared<gtsam::HessianFactor>(
-        keys()[0], J_source_T_J_source, -J_source_T_b, f);
+      M66 information = J_source_T_J_source;
+      V6D g = -J_source_T_b;
+      applyPoseNoise<6>(information, g, f, pose_sigmas, weight);
+
+      return std::make_shared<gtsam::HessianFactor>(keys()[0], information, g, f);
     }
   }
 };

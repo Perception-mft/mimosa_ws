@@ -25,8 +25,9 @@ ODOMETRY_TYPE = "nav_msgs/msg/Odometry"
 DEFAULT_IMU_TOPIC = "/debug/imu/state"
 DEFAULT_RAW_IMU_TOPIC = "/sensing/imu/imu_error"
 DEFAULT_LIDAR_TOPIC = "/debug/lidar/state"
-DEFAULT_GPS_TOPIC = "/sensing/gnss/nav_sat_fix"
+DEFAULT_GPS_TOPIC = "/awsim/sensing/gnss/nav_sat_fix"
 DEFAULT_ODOMETRY_TOPIC = "/mimosa_node/graph/odometry"
+REPORT_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
 DEFAULT_AWSIM_TOPIC = "/awsim/gt/odometry"
 MODE_TYPE = "uas_msgs/msg/Mode"
 STATUS_TYPE = "uas_msgs/msg/SystemStatus"
@@ -191,6 +192,8 @@ class PoseSeries:
     covariance: np.ndarray
     # Stamp of the late graph correction that first takes effect at this sample, else NaN.
     correction_stamp: Optional[np.ndarray] = None
+    # Those late graph correction messages themselves, at their own stamps.
+    corrections: Optional["PoseSeries"] = None
 
     def __len__(self) -> int:
         return len(self.time)
@@ -340,7 +343,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--gps-alignment",
         choices=("se3", "translation", "none"),
-        default="se3",
+        default="none",
         help="Position alignment applied to the common Mimosa map frame before GPS comparison",
     )
     parser.add_argument(
@@ -681,16 +684,19 @@ def records_to_realtime_pose_series(records: List[DecodedPose]) -> PoseSeries:
     A LiDAR/radar graph correction is published only after it has been computed, but is
     stamped with the time of its scan, which is older than the IMU-propagated odometry
     already published. Plotted at that stamp it would appear before it actually happened.
-    Such late messages are dropped and their stamp is attached to the next in-order
-    sample, the first one that includes the correction.
+    Such late messages are left out of the series and their stamp is attached to the next
+    in-order sample, the first one that includes the correction. The messages themselves
+    are kept in series.corrections for the values that belong to the scan time.
     """
     kept: List[DecodedPose] = []
     correction_stamps: List[float] = []
+    late: List[DecodedPose] = []
     latest = -math.inf
     pending = math.nan
     for item in records:
         if item.timestamp <= latest:
             pending = item.timestamp
+            late.append(item)
             continue
         latest = item.timestamp
         kept.append(item)
@@ -699,6 +705,7 @@ def records_to_realtime_pose_series(records: List[DecodedPose]) -> PoseSeries:
     # kept is already strictly increasing, so the sort below does not reorder it.
     series = records_to_pose_series(kept)
     series.correction_stamp = np.asarray(correction_stamps)
+    series.corrections = records_to_pose_series(late)
     return series
 
 
@@ -1522,28 +1529,6 @@ def gps_trajectory_figure(
     return figure
 
 
-def match_updates(
-    prior: StateSeries, updated: StateSeries, max_time_difference: float = 1.0e-3
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Pair each updated state with its pre-update state (same graph key and stamp).
-
-    Updates that reused an older graph key have no prior at their stamp and are skipped.
-    """
-    by_key: Dict[int, List[int]] = {}
-    for index, key in enumerate(prior.state_index):
-        by_key.setdefault(int(key), []).append(index)
-    pairs = []
-    for index, (key, time) in enumerate(zip(updated.state_index, updated.time)):
-        candidates = by_key.get(int(key))
-        if not candidates:
-            continue
-        best = min(candidates, key=lambda item: abs(prior.time[item] - time))
-        if abs(prior.time[best] - time) <= max_time_difference:
-            pairs.append((best, index))
-    matches = np.asarray(pairs, dtype=int).reshape(-1, 2)
-    return matches[:, 0], matches[:, 1]
-
-
 def update_residual_figure(
     title: str,
     labels: Sequence[str],
@@ -1554,7 +1539,7 @@ def update_residual_figure(
 ) -> go.Figure:
     """One row per component; each trace is (name, time, values, color).
 
-    sigma is (time, 1-sigma per component), drawn as +/-1, 2 and 3 sigma bounds.
+    sigma is (time, 1-sigma per component), drawn as +/-1 and 3 sigma bounds.
     """
     figure = make_subplots(
         rows=len(labels),
@@ -1590,8 +1575,8 @@ def update_residual_figure(
     add_sample_markers(figure)
     # Added after the common marker styling so that the bounds stay thin dashed lines.
     if sigma is not None and np.isfinite(sigma[1]).any():
-        # Only 3 sigma is shown initially; the others are enabled from the legend.
-        levels = ((3, "#d62728", True), (2, "#ff7f0e", "legendonly"), (1, "#2ca02c", "legendonly"))
+        # Only 3 sigma is shown initially; 1 sigma is enabled from the legend.
+        levels = ((3, "#d62728", True), (1, "#2ca02c", "legendonly"))
         for component in range(len(labels)):
             for level, color, visible in levels:
                 for sign in (1.0, -1.0):
@@ -1610,33 +1595,6 @@ def update_residual_figure(
                         col=1,
                     )
     return figure
-
-
-def sigma_coverage_rows(
-    quantity: str, labels: Sequence[str], difference: np.ndarray, sigma: np.ndarray
-) -> List[Tuple[str, str]]:
-    """Summary rows: share of differences within 1, 2 and 3 sigma, per component."""
-    rows = []
-    for level, gaussian in ((1, "68.3"), (2, "95.4"), (3, "99.7")):
-        values = []
-        for component, label in enumerate(labels):
-            valid = np.isfinite(sigma[:, component]) & np.isfinite(difference[:, component])
-            if not valid.any():
-                values.append(f"{label}=n/a")
-                continue
-            inside = np.abs(difference[valid, component]) <= level * sigma[valid, component]
-            values.append(
-                f"{label}={100.0 * np.mean(inside):.1f}% "
-                f"({np.count_nonzero(inside)}/{len(inside)})"
-            )
-        rows.append(
-            (
-                f"{quantity} GT update - GTSAM update within \u00b1{level}\u03c3 "
-                f"(Gaussian: {gaussian}%)",
-                ", ".join(values),
-            )
-        )
-    return rows
 
 
 def wrapped_angle_difference_deg(first: np.ndarray, second: np.ndarray) -> np.ndarray:
@@ -1797,134 +1755,12 @@ def accumulate_pose_deltas(series: StateSeries) -> Tuple[np.ndarray, np.ndarray]
     return positions, rpy
 
 
-def summary_html(
-    bag_path: Path,
-    git_branch: str,
-    git_commit: str,
-    imu: StateSeries,
-    raw_imu: ImuSeries,
-    lidar: StateSeries,
-    gps: GpsSeries,
-    output: PoseSeries,
-    awsim: PoseSeries,
-    gps_alignment: str,
-    output_gt_position_error: np.ndarray,
-    output_gt_orientation_error: np.ndarray,
-    sigma_rows: Sequence[Tuple[str, str]] = (),
-) -> str:
-    def metric(values: np.ndarray, operation, fallback: str = "n/a") -> str:
-        return fallback if values.size == 0 else f"{operation(values):.6g}"
-
-    def component_metrics(
-        values: np.ndarray,
-        operation,
-        labels: Sequence[str],
-        unit: str,
-        fallback: str = "n/a",
-    ) -> str:
-        if values.size == 0:
-            return fallback
-        result = operation(values)
-        return ", ".join(
-            f"{label}={value:.6g} {unit}" for label, value in zip(labels, result)
-        )
-
+def summary_html(bag_path: Path, git_branch: str, git_commit: str) -> str:
     rows = [
         ("Bag", str(bag_path)),
         ("Git branch", git_branch),
         ("Git commit", git_commit),
-        ("IMU samples", str(len(imu))),
-        ("Raw IMU samples", str(len(raw_imu))),
-        (
-            "Raw IMU samples with message orientation",
-            str(np.count_nonzero(np.isfinite(raw_imu.rpy_deg[:, 0]))),
-        ),
-        ("LiDAR samples", str(len(lidar))),
-        ("Mimosa output samples", str(len(output))),
-        ("AWSIM ground truth samples", str(len(awsim))),
-        ("Valid GPS samples", str(len(gps))),
-        ("GPS position alignment", gps_alignment),
-        ("Mimosa output/AWSIM GT matched samples", str(len(output_gt_position_error))),
-        (
-            "AWSIM GT - Mimosa mean position error",
-            component_metrics(
-                output_gt_position_error,
-                lambda value: np.mean(value, axis=0),
-                ("x", "y", "z"),
-                "m",
-            ),
-        ),
-        (
-            "AWSIM GT - Mimosa position RMSE by axis",
-            component_metrics(
-                output_gt_position_error,
-                lambda value: np.sqrt(np.mean(value**2, axis=0)),
-                ("x", "y", "z"),
-                "m",
-            ),
-        ),
-        (
-            "AWSIM GT - Mimosa maximum absolute position error",
-            component_metrics(
-                output_gt_position_error,
-                lambda value: np.max(np.abs(value), axis=0),
-                ("x", "y", "z"),
-                "m",
-            ),
-        ),
-        (
-            "Mimosa output position RMSE against AWSIM GT",
-            metric(
-                np.linalg.norm(output_gt_position_error, axis=1),
-                lambda value: np.sqrt(np.mean(value**2)),
-            )
-            + " m",
-        ),
-        (
-            "Mimosa output mean position error against AWSIM GT",
-            metric(np.linalg.norm(output_gt_position_error, axis=1), np.mean) + " m",
-        ),
-        (
-            "Mimosa output maximum position error against AWSIM GT",
-            metric(np.linalg.norm(output_gt_position_error, axis=1), np.max) + " m",
-        ),
-        (
-            "AWSIM GT - Mimosa mean orientation error",
-            component_metrics(
-                output_gt_orientation_error,
-                lambda value: np.mean(value, axis=0),
-                ("roll", "pitch", "yaw"),
-                "deg",
-            ),
-        ),
-        (
-            "AWSIM GT - Mimosa orientation RMSE by angle",
-            component_metrics(
-                output_gt_orientation_error,
-                lambda value: np.sqrt(np.mean(value**2, axis=0)),
-                ("roll", "pitch", "yaw"),
-                "deg",
-            ),
-        ),
-        (
-            "AWSIM GT - Mimosa maximum absolute orientation error",
-            component_metrics(
-                output_gt_orientation_error,
-                lambda value: np.max(np.abs(value), axis=0),
-                ("roll", "pitch", "yaw"),
-                "deg",
-            ),
-        ),
-        (
-            "Mimosa output mean absolute orientation error against AWSIM GT",
-            metric(np.abs(output_gt_orientation_error), np.mean) + " deg",
-        ),
-        (
-            "Mimosa output maximum absolute orientation error against AWSIM GT",
-            metric(np.abs(output_gt_orientation_error), np.max) + " deg",
-        ),
     ]
-    rows.extend(sigma_rows)
     return "<table>" + "".join(
         f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
         for label, value in rows
@@ -2094,99 +1930,66 @@ def write_report(
         mimosa_output.rpy_deg[output_matches], imu.rpy_deg[imu_output_matches]
     )
 
-    # Per-update corrections. The GT update is the correction ground truth asks for over
-    # the same step: GT motion minus predicted motion, both since the previous update.
-    # This cancels the drift accumulated before the step.
-    prior_matches, updated_matches = match_updates(imu, lidar)
-    update_time = lidar.time[updated_matches] - start_time
-    update_position_residual = (
-        lidar_position_aligned[updated_matches] - imu_position_aligned[prior_matches]
-    )
-    update_orientation_residual = wrapped_angle_difference_deg(
-        lidar.rpy_deg[updated_matches], imu.rpy_deg[prior_matches]
-    )
-    # A step needs the previous update to be the state its prediction started from.
-    steps = np.flatnonzero(np.diff(prior_matches) == 1) + 1
     gt_found, gt_indices = nearest_matches(awsim.time, lidar.time, max_time_difference)
     gt_of_update = np.full(len(lidar), -1)
     gt_of_update[gt_found] = gt_indices
-    steps = steps[
-        (gt_of_update[updated_matches[steps]] >= 0)
-        & (gt_of_update[updated_matches[steps - 1]] >= 0)
-    ]
-    current = updated_matches[steps]
-    previous = updated_matches[steps - 1]
-    prior = prior_matches[steps]
-    gt_current = gt_of_update[current]
-    gt_previous = gt_of_update[previous]
-    gt_position_update = (
-        awsim_position_aligned[gt_current] - awsim_position_aligned[gt_previous]
-    ) - (imu_position_aligned[prior] - lidar_position_aligned[previous])
-    gt_orientation_update = wrapped_angle_difference_deg(
-        wrapped_angle_difference_deg(awsim.rpy_deg[gt_current], awsim.rpy_deg[gt_previous]),
-        wrapped_angle_difference_deg(imu.rpy_deg[prior], lidar.rpy_deg[previous]),
-    )
-    position_difference = gt_position_update - update_position_residual[steps]
-    orientation_difference = wrapped_angle_difference_deg(
-        gt_orientation_update, update_orientation_residual[steps]
-    )
-    # Covariance at each update. Several output samples can share the update stamp; the
-    # last one published is the one after the correction.
-    position_sigma, orientation_sigma = pose_sigmas(mimosa_output, rotation)
-    last = np.searchsorted(mimosa_output.time, lidar.time[current] + 1.0e-6, side="right") - 1
-    has_output = last >= 0
-    has_output[has_output] = (
-        np.abs(mimosa_output.time[last[has_output]] - lidar.time[current][has_output])
+    # Covariance at each update. Several messages can share the update stamp: the late
+    # correction messages are placed after the in-order samples, so that the stable sort
+    # and side="right" pick the one published after the correction.
+    sources = [mimosa_output]
+    if mimosa_output.corrections is not None:
+        sources.append(mimosa_output.corrections)
+    pose_time = np.concatenate([source.time for source in sources])
+    sigmas = [pose_sigmas(source, rotation) for source in sources]
+    order = np.argsort(pose_time, kind="stable")
+    pose_time = pose_time[order]
+    position_sigma = np.concatenate([position for position, _ in sigmas])[order]
+    orientation_sigma = np.concatenate([orientation for _, orientation in sigmas])[order]
+    residual_figures = []
+
+    # Error of the optimized state at each LiDAR update, against its marginal covariance.
+    # Positions are both relative to the first matched update, which removes the offset
+    # between the two frame origins.
+    state_matches = np.flatnonzero(gt_of_update >= 0)
+    state_last = np.searchsorted(pose_time, lidar.time[state_matches] + 1.0e-6, side="right") - 1
+    state_has_sigma = state_last >= 0
+    state_has_sigma[state_has_sigma] = (
+        np.abs(
+            pose_time[state_last[state_has_sigma]]
+            - lidar.time[state_matches][state_has_sigma]
+        )
         <= 1.0e-3
     )
-    sigma_time = update_time[steps][has_output]
-    residual_figures = []
-    sigma_rows: List[Tuple[str, str]] = []
-    for quantity, labels, unit, update_residual, gt_update, difference, sigma in (
-        (
-            "Position",
-            ("x", "y", "z"),
-            "m",
-            update_position_residual,
-            gt_position_update,
-            position_difference,
-            position_sigma[last[has_output]],
-        ),
-        (
-            "Orientation",
-            ("Roll", "Pitch", "Yaw"),
-            "deg",
-            update_orientation_residual,
-            gt_orientation_update,
-            orientation_difference,
-            orientation_sigma[last[has_output]],
-        ),
-    ):
-        if len(update_time) == 0:
-            break
-        sigma_rows.extend(sigma_coverage_rows(quantity, labels, difference[has_output], sigma))
-        residual_figures.append(
-            update_residual_figure(
-                f"{quantity} correction per LiDAR update: GTSAM and ground truth",
-                labels,
-                unit,
-                (
-                    ("GTSAM update", update_time, update_residual, "#1f77b4"),
-                    ("GT update", update_time[steps], gt_update, "#d62728"),
-                ),
-                mode_spans,
-            )
+    if len(state_matches) > 0:
+        state_time = lidar.time[state_matches] - start_time
+        gt_state = gt_of_update[state_matches]
+        state_position_error = zero_at_first_position(
+            awsim_position_aligned[gt_state] - lidar_position_aligned[state_matches]
         )
-        residual_figures.append(
-            update_residual_figure(
-                f"{quantity} difference per LiDAR update: GT update - GTSAM update",
-                labels,
-                unit,
-                (("GT update - GTSAM update", update_time[steps], difference, "#9467bd"),),
-                mode_spans,
-                (sigma_time, sigma),
-            )
+        state_orientation_error = wrapped_angle_difference_deg(
+            awsim.rpy_deg[gt_state], lidar.rpy_deg[state_matches]
         )
+        for quantity, labels, unit, error, sigma in (
+            ("Position", ("x", "y", "z"), "m", state_position_error, position_sigma),
+            (
+                "Orientation",
+                ("Roll", "Pitch", "Yaw"),
+                "deg",
+                state_orientation_error,
+                orientation_sigma,
+            ),
+        ):
+            sigma = sigma[state_last[state_has_sigma]]
+            residual_figures.append(
+                update_residual_figure(
+                    f"{quantity} error per LiDAR update: GT - GTSAM state",
+                    labels,
+                    unit,
+                    (("GT - GTSAM state", state_time, error, "#8c564b"),),
+                    mode_spans,
+                    (state_time[state_has_sigma], sigma),
+                )
+            )
 
     imu_position_aligned = zero_at_first_position(imu_position_aligned)
     raw_imu_integrated_position = zero_at_first_position(raw_imu_integrated_position)
@@ -2348,24 +2151,36 @@ def write_report(
         )
     )
 
-    include_plotlyjs = True if plotlyjs == "inline" else "cdn"
+    from plotly.offline import get_plotlyjs, get_plotlyjs_version
+
     plot_config = {"responsive": True, "displaylogo": False}
-    fragments = [
-        pio.to_html(
-            figures[0],
-            full_html=False,
-            include_plotlyjs=include_plotlyjs,
-            config=plot_config,
+    for figure in figures:
+        figure.update_layout(
+            font={"family": REPORT_FONT, "color": "#1f2a37"},
+            title_font={"size": 17},
+            paper_bgcolor="#ffffff",
         )
-    ]
-    for index, figure in enumerate(figures[1:], start=1):
+    nav_links = "".join(
+        f'<a href="#plot-{index}">{html.escape(figure.layout.title.text.split(":")[0].split(" (")[0])}</a>'
+        for index, figure in enumerate(figures)
+    )
+    if plotlyjs == "inline":
+        plotly_script = f"<script>{get_plotlyjs()}</script>"
+    else:
+        plotly_script = (
+            f'<script src="https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js"></script>'
+        )
+    # Every figure is loaded and released with scrolling. Browsers keep only about 16 WebGL
+    # contexts and blank the oldest graph beyond that, so none may stay loaded for good.
+    fragments = []
+    for index, figure in enumerate(figures):
         figure_json = pio.to_json(
             figure, validate=False, pretty=False, remove_uids=True
         ).replace("</", "<\\/")
         height = figure.layout.height or 500
         fragments.append(
             f"""
-<section class="lazy-plot-container" data-rendered="false">
+<section class="card lazy-plot-container" id="plot-{index}" data-rendered="false">
   <div id="lazy-plot-{index}" class="lazy-plot" style="height: {height}px">
     <span>Plot loads when scrolled into view.</span>
   </div>
@@ -2374,39 +2189,45 @@ def write_report(
 """
         )
 
-    summary = summary_html(
-        bag_path,
-        git_branch,
-        git_commit,
-        imu,
-        raw_imu,
-        lidar,
-        gps,
-        mimosa_output,
-        awsim,
-        gps_alignment,
-        output_gt_position_error,
-        output_gt_orientation_error,
-        sigma_rows,
-    )
+    summary = summary_html(bag_path, git_branch, git_commit)
     document = f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mimosa state and output comparison report</title>
+  <title>Mimosa Localization Report</title>
+  {plotly_script}
   <style>
-    body {{ font-family: sans-serif; max-width: 1500px; margin: auto; padding: 1rem; }}
-    h1, h2 {{ color: #263238; }}
-    table {{ border-collapse: collapse; margin-bottom: 2rem; }}
-    th, td {{ border: 1px solid #cfd8dc; padding: 0.45rem 0.8rem; text-align: left; }}
-    th {{ background: #eceff1; }}
-    .note {{ color: #455a64; }}
-    .lazy-plot {{ width: 100%; display: flex; align-items: center; justify-content: center; }}
+    :root {{ --ink: #1f2a37; --muted: #5b6878; --line: #e3e8ef; --accent: #2563eb; }}
+    html {{ scroll-behavior: smooth; scroll-padding-top: 6.5rem; }}
+    body {{ margin: 0; background: #f4f6f9; color: var(--ink); font-family: {REPORT_FONT}; line-height: 1.55; }}
+    header {{ background: linear-gradient(120deg, #0f172a, #1e3a5f); color: #fff; padding: 2rem 1rem; }}
+    header > div, nav > div, main {{ max-width: 1500px; margin: 0 auto; }}
+    h1 {{ margin: 0; font-size: 1.6rem; font-weight: 600; }}
+    nav {{ position: sticky; top: 0; z-index: 10; background: rgba(255, 255, 255, 0.96); border-bottom: 1px solid var(--line); padding: 0.55rem 1rem; }}
+    nav > div {{ display: flex; flex-wrap: wrap; gap: 0.4rem; }}
+    nav a {{ white-space: nowrap; padding: 0.3rem 0.8rem; border: 1px solid var(--line); border-radius: 999px; color: var(--ink); font-size: 0.85rem; text-decoration: none; }}
+    nav a:hover, nav a:focus-visible {{ border-color: var(--accent); color: var(--accent); }}
+    main {{ padding: 1.25rem 1rem 3rem; }}
+    .card {{ background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06); padding: 0.75rem; margin-bottom: 1.25rem; overflow: hidden; }}
+    table {{ border-collapse: collapse; width: 100%; }}
+    th, td {{ border-bottom: 1px solid var(--line); padding: 0.55rem 0.8rem; text-align: left; overflow-wrap: anywhere; }}
+    tr:last-child > * {{ border-bottom: 0; }}
+    th {{ width: 11rem; color: var(--muted); font-weight: 600; }}
+    td {{ font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 0.9rem; }}
+    summary {{ cursor: pointer; font-weight: 600; padding: 0.25rem 0.8rem; }}
+    .note {{ color: var(--muted); max-width: 100ch; padding: 0 0.8rem; font-size: 0.92rem; }}
+    .lazy-plot {{ width: 100%; display: flex; align-items: center; justify-content: center; color: var(--muted); }}
+    .lazy-plot.js-plotly-plot {{ display: block; }}
   </style>
 </head>
 <body>
-  <h1>Mimosa IMU/LiDAR/output/GPS/AWSIM comparison</h1>
+  <header><div><h1>Mimosa Localization Report</h1></div></header>
+  <nav aria-label="Figures"><div>{nav_links}</div></nav>
+  <main>
+  <section class="card">{summary}</section>
+  <details class="card">
+  <summary>How to read this report</summary>
   <p class="note">Mimosa output samples (including the Mimosa error traces) are colored by update source (mode/status stamps were shifted by {-clock_offset:+.3f} s from the node clock to the sensor clock): <span style="color:{SENSOR_COLORS[0]}">IMU</span>, <span style="color:{SENSOR_COLORS[1]}">LiDAR</span>, <span style="color:{SENSOR_COLORS[2]}">radar</span>, <span style="color:{SENSOR_COLORS[-1]}">unknown</span>.</p>
   <p class="note">Mimosa output is shown as it was available in real time: a LiDAR/radar correction appears at the first output sample that includes it, not at the older timestamp of its scan.</p>
   <p class="note">The AWSIM odometry stream is already expressed in ROS coordinates with Z-up.
@@ -2430,31 +2251,26 @@ def write_report(
   body-frame deltas, anchored to its first recorded orientation; they do not derive increments by
   subtracting absolute states. Each error subplot also includes AWSIM ground truth minus the IMU
   cumsum and AWSIM ground truth minus the LiDAR cumsum.</p>
-  <p class="note">The per-update correction figures have one sample per GTSAM LiDAR update, paired
-  with the IMU-predicted state of the same graph key and timestamp. The GTSAM update is the state
-  after optimization minus the predicted state. The GT update is the AWSIM motion since the previous
-  update minus the predicted motion since that update's optimized state, so a perfect correction of
-  the step would make the two equal. The difference figures show the GT update minus the GTSAM
-  update. Angles are roll/pitch/yaw differences.</p>
-  <p class="note">The dashed lines on the difference figures are &plusmn;1, 2 and 3&sigma; from the
-  Mimosa odometry covariance at each update; only 3&sigma; is shown until the others are enabled
-  from the legend. The difference is the change in error over one step, while
-  the covariance is the uncertainty of the whole pose, so the lines are a scale reference and not a
-  consistency test.</p>
-  <h2>Summary</h2>
-  {summary}
+  <p class="note">The GT - GTSAM state figures show the error of the optimized state itself at each
+  LiDAR update. Position errors are relative to the first matched update, so that error is zero there
+  by construction. The dashed lines are &plusmn;1 and 3&sigma; from the Mimosa odometry covariance at
+  each update; only 3&sigma; is shown until 1&sigma; is enabled from the legend.</p>
+  </details>
   {''.join(fragments)}
+  </main>
   <script>
     (() => {{
       const plotConfig = {json.dumps(plot_config)};
       const containers = document.querySelectorAll('.lazy-plot-container');
 
       function renderPlot(container) {{
+        if (container.dataset.rendered === 'loading') container.dataset.releaseAfterLoad = 'false';
         if (container.dataset.rendered !== 'false') return;
         container.dataset.rendered = 'loading';
         container.dataset.releaseAfterLoad = 'false';
         const graph = container.querySelector('.lazy-plot');
         const spec = JSON.parse(container.querySelector('.plot-spec').textContent);
+        graph.textContent = '';
         Plotly.newPlot(graph, spec.data, spec.layout, plotConfig)
           .then(() => {{
             container.dataset.rendered = 'true';
@@ -2473,7 +2289,13 @@ def write_report(
         }}
         if (container.dataset.rendered !== 'true') return;
         const graph = container.querySelector('.lazy-plot');
+        const canvases = graph.querySelectorAll('canvas');
         Plotly.purge(graph);
+        // Free the WebGL contexts now, not whenever the browser collects the removed canvases.
+        for (const canvas of canvases) {{
+          const context = canvas.getContext('webgl');
+          if (context) context.getExtension('WEBGL_lose_context')?.loseContext();
+        }}
         graph.innerHTML = '<span>Plot loads when scrolled into view.</span>';
         container.dataset.rendered = 'false';
       }}
@@ -2485,7 +2307,7 @@ def write_report(
             else releasePlot(entry.target);
           }}
         }},
-        {{ rootMargin: '600px 0px' }}
+        {{ rootMargin: '200px 0px' }}
       );
       containers.forEach((container) => observer.observe(container));
     }})();
