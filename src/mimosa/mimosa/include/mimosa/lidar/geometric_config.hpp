@@ -26,6 +26,11 @@ struct RegistrationConfig
   float lidar_point_noise_std_dev = 0.02;
   bool use_huber = true;
   float huber_threshold = 1.345;
+  // Minimum uncertainty of the pose constraint given by one scan. 0 disables it
+  float lidar_pose_translation_std_dev = 0.0;
+  float lidar_pose_rotation_std_dev_deg = 0.0;
+  // Scales the information of the lidar factor. 1 leaves it unchanged
+  float lidar_information_weight = 1.0;
   bool reg_4_dof = false;
   bool project_on_degneneracy = true;
   float degen_thresh_rot = 10;

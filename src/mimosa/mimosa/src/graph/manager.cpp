@@ -49,8 +49,8 @@ Manager::Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager)
     "/mast/navigation/mode", rclcpp::QoS(1).reliable().transient_local());
   publishMode(uas_msgs::msg::ModeEnum::INITIALIZATION);
 
-#ifndef NDEBUG
-  // Debug builds only (NDEBUG undefined): status publishing is compiled out otherwise.
+#ifdef MIMOSA_VERBOSE
+  // Verbose builds only (-DMIMOSA_VERBOSE=ON): status publishing is compiled out otherwise.
   // Latched system status, republished periodically so sensor connection timeouts are reported.
   pub_status_ = pnh.create_publisher<uas_msgs::msg::SystemStatus>(
     "/mast/navigation/status", rclcpp::QoS(1).reliable().transient_local());
@@ -96,7 +96,7 @@ void Manager::reportSensorMessage(const std::string & sensor_type, const double 
       }
     }
   }
-  // Publish on every sensor message (null in non-debug builds).
+  // Publish on every sensor message (null in non-verbose builds).
   if (pub_status_) publishStatus();
 }
 
@@ -818,6 +818,25 @@ void Manager::updateStateToKeyTs(const gtsam::Key key, const double ts)
   const auto g = smoother_->calculateEstimate<gtsam::Unit3>(G(0));
 
   state_.update(key, ts, gtsam::NavState(p, v), b, g);
+  updatePoseCovariance(key, p);
+}
+
+void Manager::updatePoseCovariance(const gtsam::Key key, const gtsam::Pose3 & pose)
+{
+  pose_covariance_.fill(0.0);
+  try {
+    // GTSAM orders the Pose3 tangent as [rotation, translation], both in the body frame.
+    // ROS expects [translation, rotation] about the fixed axes of the header frame.
+    const gtsam::Matrix6 body = smoother_->marginalCovariance(X(key));
+    const M33 R = pose.rotation().matrix();
+    gtsam::Matrix6 to_map = gtsam::Matrix6::Zero();
+    to_map.block<3, 3>(0, 3) = R;
+    to_map.block<3, 3>(3, 0) = R;
+    Eigen::Map<Eigen::Matrix<double, 6, 6, Eigen::RowMajor>>(pose_covariance_.data()) =
+      to_map * body * to_map.transpose();
+  } catch (const std::exception & e) {
+    logger_->warn("Could not compute pose covariance for key {}: {}", gdkf(X(key)), e.what());
+  }
 }
 
 void Manager::initializeGraph(
@@ -905,6 +924,8 @@ void Manager::publishStateEstimate(const gtsam::NavState & nav_state, const doub
     odometry.child_frame_id = config_.body_frame;
     odometry.header.stamp = toStamp(ts);
     convert(nav_state.pose(), odometry.pose.pose);
+    // IMU-rate predictions carry the covariance of the graph state they are propagated from.
+    std::copy(pose_covariance_.begin(), pose_covariance_.end(), odometry.pose.covariance.begin());
     convert(nav_state.velocity(), odometry.twist.twist.linear);
     pub_odometry_->publish(odometry);
   }

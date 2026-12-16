@@ -8,8 +8,8 @@ usage() {
 Usage:
   run_mimosa_bag.sh [OPTIONS] INPUT_BAG OUTPUT_BAG
 
-Starts MIMOSA, records all topics to OUTPUT_BAG, and plays all topics from
-INPUT_BAG. When playback ends, the recording is stopped cleanly and
+Starts MIMOSA, records all topics to OUTPUT_BAG, and plays the /awsim topics
+from INPUT_BAG. When playback ends, the recording is stopped cleanly and
 mimosa_report.py, plot_imu_report.py and lidar_bag_report.py are run on the new bag.
 Topic names for the reports are read from the profile's hardware_params.yaml.
 
@@ -259,9 +259,11 @@ play_cmd=(
   --rate "$PLAYBACK_RATE"
   --start-offset "$START_OFFSET"
   --disable-keyboard-controls
+  # Only simulator topics: recorded /mast and /mimosa_node outputs would mix with the live ones.
+  --regex '/awsim/.*'
 )
 play_cmd+=("${EXTRA_PLAY_ARGS[@]}")
-echo "Playing all topics from: $INPUT_BAG"
+echo "Playing the /awsim topics from: $INPUT_BAG"
 setsid "${play_cmd[@]}" &
 PLAY_PID=$!
 set +e

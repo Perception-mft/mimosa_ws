@@ -24,6 +24,9 @@ void declare_config(RegistrationConfig & config)
   field(config.lidar_point_noise_std_dev, "lidar_point_noise_std_dev", "m");
   field(config.use_huber, "use_huber", "bool");
   field(config.huber_threshold, "huber_threshold", "amount in standard deviations");
+  field(config.lidar_pose_translation_std_dev, "lidar_pose_translation_std_dev", "m");
+  field(config.lidar_pose_rotation_std_dev_deg, "lidar_pose_rotation_std_dev_deg", "deg");
+  field(config.lidar_information_weight, "lidar_information_weight", "scale");
   field(config.reg_4_dof, "reg_4_dof", "bool");
   field(config.project_on_degneneracy, "project_on_degneneracy", "bool");
   field(config.degen_thresh_rot, "degen_thresh_rot", "num_virtual_features");
@@ -46,6 +49,9 @@ void declare_config(RegistrationConfig & config)
   check(config.plane_validity_distance, GT, 0.0, "plane_validity_distance");
   check(config.lidar_point_noise_std_dev, GT, 0.0, "lidar_point_noise_std_dev");
   check(config.huber_threshold, GE, 0.0, "huber_threshold");
+  check(config.lidar_pose_translation_std_dev, GE, 0.0, "lidar_pose_translation_std_dev");
+  check(config.lidar_pose_rotation_std_dev_deg, GE, 0.0, "lidar_pose_rotation_std_dev_deg");
+  check(config.lidar_information_weight, GT, 0.0, "lidar_information_weight");
 }
 
 void declare_config(GeometricConfig & config)

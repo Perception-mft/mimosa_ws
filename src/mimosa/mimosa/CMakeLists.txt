@@ -41,6 +41,11 @@ file(GLOB_RECURSE MIMOSA_SOURCES CONFIGURE_DEPENDS
 add_library(${PROJECT_NAME}_lib ${MIMOSA_SOURCES})
 target_compile_features(${PROJECT_NAME}_lib PUBLIC cxx_std_17)
 target_compile_definitions(${PROJECT_NAME}_lib PUBLIC USE_OPENMP=1)
+# Verbose output, independent of the build type: publishes /mast/navigation/status.
+option(MIMOSA_VERBOSE "Publish the navigation system status" OFF)
+if(MIMOSA_VERBOSE)
+  target_compile_definitions(${PROJECT_NAME}_lib PRIVATE MIMOSA_VERBOSE)
+endif()
 target_include_directories(${PROJECT_NAME}_lib PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>
