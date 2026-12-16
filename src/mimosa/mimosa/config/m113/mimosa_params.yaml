@@ -10,9 +10,9 @@ imu:
     reliable_qos: true
     max_buffer_duration: 30
     pose_init_wait_secs: 5
-    pose_init_max_acc_std: 0.2 # [m/s^2]
-    pose_init_max_gyro_std: 0.02 # [rad/s]
-    pose_init_max_gyro_mean: 0.05 # [rad/s]
+    pose_init_max_acc_std: 1 # [m/s^2]
+    pose_init_max_gyro_std: 1 # [rad/s]
+    pose_init_max_gyro_mean: 1.0 # [rad/s]
     pose_init_max_gravity_error: 1.0 # [m/s^2]
     interpolation_max_ts_diff: 1 #s
     extrapolation_max_ts_diff: 0.15 #s
@@ -119,7 +119,7 @@ lidar:
       max_num_iterations: 50
       convergence_criterion: 0.0001
       max_num_threads: 0
-      deskew: false
+      deskew: true
       lidar_pose_translation_std_dev: 0.2
       lidar_pose_rotation_std_dev_deg: 0.3
       lidar_information_weight: 1.0
