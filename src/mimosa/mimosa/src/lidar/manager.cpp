@@ -89,8 +89,21 @@ void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
     case PType::RobotecGpuLidar:
       prepareInput<PointRobotecGpuLidar>(msg);
       break;
+    case PType::RobotecGpuLidarTimed:
+      prepareInput<PointRobotecGpuLidarTimed>(msg);
+      break;
     default:
       throw std::runtime_error("Unsupported point type");
+  }
+
+  // A simulated scan is published at its start, before the IMU measurements taken during it exist.
+  // Wait for them, since deskewing would otherwise extrapolate the motion over the whole scan.
+  if (
+    corrected_ts_ > header_ts_ &&
+    !imu_manager_->waitForMeasurement(corrected_ts_, std::chrono::seconds(1))) {
+    logger_->warn(
+      "IMU stopped before the end of the scan at ts: {}. Ignoring this scan", corrected_ts_);
+    return;
   }
 
   // The first scan is used to initialize the LiDAR pipeline and is not deskewed. The graph may
@@ -358,6 +371,8 @@ void Manager::prepareInput(const sensor_msgs::msg::PointCloud2::ConstSharedPtr m
       // RobotecGPULidar publishes a complete simulated frame without
       // per-point timing, so all points share the message header timestamp.
       t_ns = 0;
+    } else if constexpr (std::is_same<PointT, PointRobotecGpuLidarTimed>::value) {
+      t_ns = pin.time_stamp * 1e9;
     } else {
       throw std::runtime_error("Time decoding not implemented for this point type");
     }

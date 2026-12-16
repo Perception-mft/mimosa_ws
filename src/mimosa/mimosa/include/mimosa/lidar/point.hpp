@@ -137,6 +137,21 @@ struct EIGEN_ALIGN16 PointRobotecGpuLidar
   uint16_t ring;
   EIGEN_MAKE_ALIGNED_OPERATOR_NEW
 };
+
+// AWSIM "Pcl48" cloud emitted by RobotecGPULidar. time_stamp is the firing time in seconds since
+// the beginning of the scan when the simulator applies velocity distortion. It is 0 for all points
+// when it does not, i.e. when the whole scan is taken at the header timestamp.
+struct EIGEN_ALIGN16 PointRobotecGpuLidarTimed
+{
+  PCL_ADD_POINT4D;
+  float intensity;
+  uint16_t ring;
+  float azimuth;
+  float distance;
+  uint8_t return_type;
+  double time_stamp;  // Time in secs since the beginning of the scan
+  EIGEN_MAKE_ALIGNED_OPERATOR_NEW
+};
 }  // namespace lidar
 }  // namespace mimosa
 
@@ -191,3 +206,9 @@ POINT_CLOUD_REGISTER_POINT_STRUCT(
   mimosa::lidar::PointRobotecGpuLidar,
   (float, x, x)(float, y, y)(float, z, z)(float, intensity, intensity)(
     std::uint16_t, ring, channel))
+
+POINT_CLOUD_REGISTER_POINT_STRUCT(
+  mimosa::lidar::PointRobotecGpuLidarTimed,
+  (float, x, x)(float, y, y)(float, z, z)(float, intensity, intensity)(
+    std::uint16_t, ring, channel)(float, azimuth, azimuth)(float, distance, distance)(
+    std::uint8_t, return_type, return_type)(double, time_stamp, time_stamp))

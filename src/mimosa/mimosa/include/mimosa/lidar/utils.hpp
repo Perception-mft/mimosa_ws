@@ -44,7 +44,8 @@ enum class PType
   Velodyne,
   VelodyneAnybotics,
   Rslidar,
-  RobotecGpuLidar
+  RobotecGpuLidar,
+  RobotecGpuLidarTimed
 };
 
 inline PType decodePointType(const std::vector<sensor_msgs::msg::PointField> & fields)
@@ -83,6 +84,11 @@ inline PType decodePointType(const std::vector<sensor_msgs::msg::PointField> & f
 
   if (fieldsMatch(fields, getFieldsFromPointType<PointRslidar>())) {
     return PType::Rslidar;
+  }
+
+  // Must be checked before PointRobotecGpuLidar, whose fields are a prefix of this type
+  if (fieldsMatch(fields, getFieldsFromPointType<PointRobotecGpuLidarTimed>())) {
+    return PType::RobotecGpuLidarTimed;
   }
 
   if (fieldsMatch(fields, getFieldsFromPointType<PointRobotecGpuLidar>())) {

@@ -6,7 +6,10 @@
 
 #pragma once
 
+#include <chrono>
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 
 // mimosa
 #include "mimosa/state.hpp"
@@ -97,6 +100,7 @@ private:
   // Member variables
   ImuBuffer buffer_;
   std::mutex buffer_mutex_;
+  std::condition_variable buffer_cv_;  // Notified on every new measurement in the buffer
   std::optional<double> orientation_yaw_;
   bool has_recieved_first_message_ = false;
   std::shared_ptr<gtsam::PreintegrationParams> preintegrator_params_;
@@ -159,6 +163,10 @@ public:
   void getInterpolatedMeasurements(
     const double ts_start, const double ts_end, ImuBuffer & measurements,
     const bool dont_interpolate_first_measurement = false);
+  // Blocks until the buffer holds a measurement at or after ts. Returns false if no new measurement
+  // arrives for max_silence (wall time), so it follows a simulation that is slower than real time.
+  // Must not be called from the IMU callback group.
+  bool waitForMeasurement(const double ts, const std::chrono::milliseconds max_silence);
   size_t getNumMeasurementsBetween(const double t1, const double t2);
   void addImuFactor(
     const double ts_0, const double ts_1, const gtsam::imuBias::ConstantBias & bias_0,

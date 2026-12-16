@@ -130,6 +130,8 @@ void Manager::callback(const sensor_msgs::msg::Imu::ConstSharedPtr msg)
     }
   }
 
+  buffer_cv_.notify_all();
+
   if (measurement_callback_) {
     measurement_callback_(ts);
   }
@@ -478,6 +480,19 @@ void Manager::getInterpolatedMeasurements(
 
   // If e_itr happens to have the same time as ts_end, then this will just do an extra interpolation,
   // but that is ok since this is extremely cheap and almost never happens.
+}
+
+bool Manager::waitForMeasurement(const double ts, const std::chrono::milliseconds max_silence)
+{
+  std::unique_lock<std::mutex> lock(buffer_mutex_);
+  while (buffer_.empty() || buffer_.back().first < ts) {
+    const double last_ts = buffer_.empty() ? 0.0 : buffer_.back().first;
+    const bool received = buffer_cv_.wait_for(lock, max_silence, [this, last_ts]() {
+      return !buffer_.empty() && buffer_.back().first > last_ts;
+    });
+    if (!received) return false;
+  }
+  return true;
 }
 
 size_t Manager::getNumMeasurementsBetween(const double t1, const double t2)
