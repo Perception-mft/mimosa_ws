@@ -101,6 +101,27 @@ public:
 
   int getLinearizeCount() const { return linearize_count_; }
 
+  // Computes the source pose correction that the point residuals ask for at the last linearization
+  // point: delta = -H^-1 * J^T * e. It is ordered [rotation, translation] in the source body frame and
+  // is applied as T * Exp(delta). Returns false if the points do not constrain all six directions.
+  bool computePoseCorrection(V6D & delta, V6D & std_devs) const
+  {
+    delta.setZero();
+    std_devs.setZero();
+
+    const Eigen::SelfAdjointEigenSolver<M66> es(points_H_);
+    if (es.info() != Eigen::Success) return false;
+
+    const V6D & eigenvalues = es.eigenvalues();  // Sorted in increasing order
+    if (!(eigenvalues(0) > 1e-9 * eigenvalues(5))) return false;
+
+    const M66 covariance = es.eigenvectors() * eigenvalues.cwiseInverse().asDiagonal() *
+                           es.eigenvectors().transpose();
+    delta = -covariance * points_J_T_e_;
+    std_devs = covariance.diagonal().cwiseSqrt();
+    return true;
+  }
+
 private:
   const bool is_binary_;
   IncrementalVoxelMapPCL::Ptr ivox_target_;
@@ -144,6 +165,10 @@ private:
   mutable M33 degen_eigenvectors_trans_;
 
   mutable int linearize_count_;
+
+  // Source pose system of the point residuals alone, i.e. before any projection or pose noise
+  mutable M66 points_H_ = M66::Zero();
+  mutable M61 points_J_T_e_ = M61::Zero();
 
 public:
   ICPFactor(
@@ -431,6 +456,9 @@ public:
       J_target_T_b += J_target_T_b_thread[i];
       f += f_thread[i];
     }
+
+    points_H_ = J_source_T_J_source;
+    points_J_T_e_ = J_source_T_b;
 
     // Get the final localizabilities
     computeLocalizability(

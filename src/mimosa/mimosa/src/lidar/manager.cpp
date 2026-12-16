@@ -39,6 +39,11 @@ Manager::Manager(
   pub_debug_ = pnh.create_publisher<mimosa_msgs::msg::LidarManagerDebug>("lidar/manager/debug", 1);
   pub_factor_graph_state_ =
     pnh.create_publisher<mimosa_msgs::msg::FactorGraphState>("/debug/lidar/state", 10);
+#ifdef MIMOSA_VERBOSE
+  // Verbose builds only (-DMIMOSA_VERBOSE=ON)
+  pub_imu_prediction_ =
+    pnh.create_publisher<mimosa_msgs::msg::ImuDelta>("lidar/manager/imu_prediction", 10);
+#endif
 
   // Setup trajectory logger
   trajectory_logger_ = createLogger(
@@ -142,6 +147,20 @@ void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
     // Get the new factors
     gtsam::Values initial_values = opt_values;
     initial_values.insert_or_assign(X(new_key_), propagated_state_.pose());
+
+    if (pub_imu_prediction_) {
+      // The integrated IMU data between the last graph state and this scan, without that state
+      mimosa_msgs::msg::ImuDelta imu_delta;
+      imu_delta.header.stamp = toStamp(corrected_ts_);
+      imu_delta.header.frame_id = config_.base.body_frame;
+      imu_delta.delta_t = imu_preintegrator_->deltaTij();
+      convert(
+        gtsam::Point3(gtsam::Rot3::Logmap(imu_preintegrator_->deltaRij())), imu_delta.rotation);
+      convert(gtsam::Point3(imu_preintegrator_->deltaVij()), imu_delta.velocity);
+      convert(gtsam::Point3(imu_preintegrator_->deltaPij()), imu_delta.position);
+      pub_imu_prediction_->publish(imu_delta);
+    }
+
     gtsam::NonlinearFactorGraph new_factors;
     getFactors(initial_values, new_factors);
 

@@ -4,7 +4,10 @@
 Reads the lidar PointCloud2 topic (rate section only), ``/debug/lidar/state``
 (FactorGraphState) and writes one self-contained, interactive Plotly HTML
 report: point cloud rate / timing, per-step motion and, when available, the
-error against ground truth (``/awsim/gt/odometry``).
+lidar pose correction (``/mimosa_node/lidar/geometric/pose_correction``), its sum
+with the IMU preintegration (``/mimosa_node/lidar/manager/imu_prediction``), both
+only published by -DMIMOSA_VERBOSE=ON builds, and the error against ground truth
+(``/awsim/gt/odometry``).
 
 Run with ROS 2 and the workspace sourced, using the venv that has plotly:
 
@@ -23,6 +26,8 @@ import numpy as np
 CLOUD_TOPIC = "/sensing/lidar/Front/pointcloud_raw"
 STATE_TOPIC = "/debug/lidar/state"
 GT_TOPIC = "/awsim/gt/odometry"
+CORRECTION_TOPIC = "/mimosa_node/lidar/geometric/pose_correction"
+IMU_DELTA_TOPIC = "/mimosa_node/lidar/manager/imu_prediction"
 AXES = ("x", "y", "z")
 REJECT_FIELDS = (
     "n_rejected_insufficient_corres_points",
@@ -226,6 +231,39 @@ def extract_state(msgs) -> dict[str, np.ndarray]:
     )
 
 
+def extract_correction(msgs) -> dict[str, np.ndarray]:
+    """LidarPoseCorrection messages; rotations in degrees, invalid messages as NaN."""
+    valid = np.array([m.valid for _, m in msgs], dtype=bool)
+
+    def vec(field, scale=1.0):
+        v = np.array([(getattr(m, field).x, getattr(m, field).y, getattr(m, field).z) for _, m in msgs], dtype=float)
+        v[~valid] = np.nan
+        return v * scale
+
+    return dict(
+        t=np.array([stamp_s(b, m) for b, m in msgs]),
+        valid=valid,
+        n_corr=np.array([m.n_correspondances for _, m in msgs], dtype=float),
+        trans=vec("translation"),
+        rot=vec("rotation", 180.0 / np.pi),
+        trans_std=vec("translation_std_dev"),
+        rot_std=vec("rotation_std_dev", 180.0 / np.pi),
+    )
+
+
+def extract_imu_delta(msgs) -> dict[str, np.ndarray]:
+    """ImuDelta messages: integrated IMU data without start pose, start velocity and gravity."""
+    def vec(field):
+        return np.array([(getattr(m, field).x, getattr(m, field).y, getattr(m, field).z) for _, m in msgs], dtype=float)
+
+    return dict(
+        t=np.array([stamp_s(b, m) for b, m in msgs]),
+        dt=np.array([m.delta_t for _, m in msgs], dtype=float),
+        rot=vec("rotation"),
+        pos=vec("position"),
+    )
+
+
 def extract_gt(msgs) -> dict[str, np.ndarray]:
     o = lambda m: m.pose.pose.orientation  # noqa: E731
     return dict(
@@ -303,7 +341,7 @@ def timing_section_content(t: np.ndarray, go, make_subplots, layout) -> str | tu
     return table + note, fig
 
 
-def build_figures(cloud_t, state, gt, topics):
+def build_figures(cloud_t, state, gt, correction, imu_delta, topics):
     import plotly.graph_objects as go
     from plotly.subplots import make_subplots
 
@@ -330,6 +368,20 @@ def build_figures(cloud_t, state, gt, topics):
     if state is not None and state["t"].size:
         title, blurb, figs = _step_section(state, go, make_subplots, layout, line)
         sections.append((title, topics_line((topics["state"], "FactorGraphState, pose")) + blurb, figs))
+
+    if correction is not None and correction["t"].size:
+        title, blurb, figs = _correction_section(correction, make_subplots, layout, line)
+        sections.append((title, topics_line((topics["correction"], "LidarPoseCorrection")) + blurb, figs))
+
+    if all(d is not None and d["t"].size for d in (state, correction, imu_delta)):
+        title, blurb, figs = _imu_lidar_sum_section(state, correction, imu_delta, gt, make_subplots, layout, line)
+        used = [(topics["imu_delta"], "ImuDelta"), (topics["correction"], "LidarPoseCorrection"),
+                (topics["state"], "FactorGraphState, start velocity, orientation and gravity of each step")]
+        if gt is not None and gt["t"].size:
+            used.append((topics["gt"], "nav_msgs/Odometry, ground truth"))
+        sections.append((title, topics_line(*used) + blurb, figs))
+
+    if state is not None and state["t"].size:
         if gt is not None and gt["t"].size > 3 and state["t"].size > 3:
             title, blurb, figs = _gt_section(state, gt, go, make_subplots, layout, line)
             sections.append((title, topics_line((topics["state"], "FactorGraphState, estimate pose"),
@@ -389,6 +441,199 @@ def _step_section(state, go, make_subplots, layout, line):
                 f"not a lidar-only registration. {n_gap} state-index gap(s) in this bag. Use it to spot jumps, jitter or "
                 "implausible speeds between consecutive lidar updates.")
     return ("Motion between consecutive lidar states (before GTSAM update)", note + stats_table(rows, units), [fig])
+
+
+def _correction_section(corr, make_subplots, layout, line):
+    """Pose correction requested by the scan-to-map residuals alone, with its standard deviations."""
+    t = corr["t"] - corr["t"][0]
+
+    def figure(trans, rot, suffix):
+        fig = make_subplots(rows=2, cols=1, shared_xaxes=True, vertical_spacing=0.09,
+                            row_titles=(f"translation{suffix} [m]", f"rotation{suffix} [deg]"))
+        for a, ax in enumerate(AXES):
+            for r, v in enumerate((trans, rot), 1):
+                line(fig, t, v[:, a], ax, r, 1, COLORS[a], legendgroup=ax, showlegend=(r == 1))
+        fig.update_xaxes(title_text="time [s]", row=2, col=1)
+        fig.update_layout(**{**layout, "height": 600})
+        return fig
+
+    rows, units = {}, {}
+    for key, name, unit in (("trans", "translation", "m"), ("rot", "rotation", "deg")):
+        for a, ax in enumerate(AXES):
+            rows[f"{name} {ax}"], units[f"{name} {ax}"] = corr[key][:, a], unit
+        rows[f"|{name}|"], units[f"|{name}|"] = np.linalg.norm(corr[key], axis=1), unit
+    for key, name, unit in (("trans_std", "translation std dev", "m"), ("rot_std", "rotation std dev", "deg")):
+        for a, ax in enumerate(AXES):
+            rows[f"{name} {ax}"], units[f"{name} {ax}"] = corr[key][:, a], unit
+    rows["correspondences"] = corr["n_corr"]
+
+    kv = kv_table([("messages", str(t.size)), ("invalid (not solvable)", str(int((~corr["valid"]).sum())))])
+    note = para(
+        "The change to the predicted (IMU-propagated) body pose that the scan-to-map lidar residuals ask for on their own: one "
+        "Gauss-Newton step, <code>&delta; = &minus;H<sup>-1</sup>J<sup>T</sup>e</code>, applied as "
+        "<code>T&middot;Exp(&delta;)</code> and expressed in the body frame. It is not the correction after the smoother, "
+        "which also weighs the IMU, and it is not the lidar mounting error. A mean away from zero means the "
+        "prediction is consistently off in that direction; spikes mark scans where prediction and map disagree.")
+    std_note = para(
+        "The second figure shows the standard deviations, from the diagonal of <code>H<sup>-1</sup></code>. An axis whose "
+        "standard deviation rises well above the others is poorly constrained by the scene, so its correction should not "
+        "be trusted. They include the point noise only and are optimistic.")
+    return ("Lidar pose correction (scan-to-map)", note + std_note + kv + stats_table(rows, units),
+            [figure(corr["trans"], corr["rot"], ""), figure(corr["trans_std"], corr["rot_std"], " std dev")])
+
+
+def _exp_so3(w: np.ndarray) -> np.ndarray:
+    """Rotation vectors [rad] (n, 3) -> rotation matrices (n, 3, 3)."""
+    angle = np.linalg.norm(w, axis=1)
+    x, y, z = w.T
+    o = np.zeros_like(x)
+    k = np.stack([np.stack([o, -z, y], -1), np.stack([z, o, -x], -1), np.stack([-y, x, o], -1)], axis=1)
+    safe = np.where(angle > 1e-9, angle, 1.0)
+    a = np.where(angle > 1e-9, np.sin(safe) / safe, 1.0)[:, None, None]
+    b = np.where(angle > 1e-9, (1 - np.cos(safe)) / safe**2, 0.5)[:, None, None]
+    return np.eye(3) + a * k + b * (k @ k)
+
+
+def _accumulate(rot: np.ndarray, trans: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Chain relative motions into poses that start at identity; returns (n+1) rotations and positions."""
+    r_out, p_out = [np.eye(3)], [np.zeros(3)]
+    for dr, dp in zip(rot, trans):
+        p_out.append(p_out[-1] + r_out[-1] @ dp)
+        r_out.append(r_out[-1] @ dr)
+    return np.array(r_out), np.array(p_out)
+
+
+def _match_stamps(t_query: np.ndarray, t: np.ndarray, tol: float = 1e-4) -> np.ndarray:
+    """Index into the sorted t of the sample equal to each query stamp, -1 if there is none."""
+    i = np.clip(np.searchsorted(t, t_query - tol), 0, t.size - 1)
+    return np.where(np.abs(t[i] - t_query) <= tol, i, -1)
+
+
+def _imu_lidar_sum_section(state, corr, imu, gt, make_subplots, layout, line):
+    """Per-scan sum of IMU preintegration and lidar correction, and its accumulation against ground truth."""
+    title = "IMU preintegration + lidar correction"
+    ts = state["t"]
+    rot0 = quat_to_matrix(state["quat"])[:-1]
+    state_dp, state_dq = _relative_pose(state["pos"], state["quat"])
+    state_dr = quat_to_matrix(state_dq)
+
+    # A step needs its IMU and correction messages, and an integration that started at the previous state
+    i_imu, i_corr = _match_stamps(ts[1:], imu["t"]), _match_stamps(ts[1:], corr["t"])
+    ok = (i_imu >= 0) & (i_corr >= 0)
+    ok &= np.abs(imu["dt"][i_imu] - np.diff(ts)) < 1e-3
+    ok &= corr["valid"][i_corr]
+    if not ok.any():
+        return (title, "<p>No scan has matching IMU, correction and state messages.</p>", [])
+
+    # IMU motion in the body frame of the previous state: R0^T (v dt + g dt^2 / 2) + preintegrated position
+    dt = imu["dt"][i_imu][:, None]
+    free = state["vel"][:-1] * dt + 0.5 * state["grav"][:-1] * dt**2
+    imu_dp = np.einsum("nji,nj->ni", rot0, free) + imu["pos"][i_imu]
+    imu_dr = _exp_so3(imu["rot"][i_imu])
+    # Right-multiply by Exp(correction). V(w) is I + [w]x / 2 to first order, exact enough for these angles
+    cw, cv = np.radians(corr["rot"][i_corr]), corr["trans"][i_corr]
+    sum_dp = imu_dp + np.einsum("nij,nj->ni", imu_dr, cv + 0.5 * np.cross(cw, cv))
+    sum_dr = imu_dr @ _exp_so3(cw)
+    # Steps without data take the published state motion, so that the accumulated trajectories stay connected
+    for dr, dp in ((imu_dr, imu_dp), (sum_dr, sum_dp)):
+        dr[~ok], dp[~ok] = state_dr[~ok], state_dp[~ok]
+
+    t = ts - ts[0]
+    rpy = ("roll", "pitch", "yaw")
+    c_imu, c_corr, c_sum, c_state = COLORS[0], COLORS[3], COLORS[1], COLORS[2]
+
+    def gaps(v):
+        return np.where(ok[:, None], v, np.nan)
+
+    step = make_subplots(rows=3, cols=2, shared_xaxes=True, vertical_spacing=0.06, horizontal_spacing=0.08,
+                         column_titles=("Translation per scan [m]", "Rotation per scan [deg]"))
+    columns = ((imu_dp, corr["trans"][i_corr], sum_dp),
+               (matrix_to_rpy_deg(imu_dr), corr["rot"][i_corr], matrix_to_rpy_deg(sum_dr)))
+    for col, (v_imu, v_corr, v_sum) in enumerate(columns, 1):
+        for a in range(3):
+            for v, name, color in ((v_imu, "IMU preintegration", c_imu), (v_corr, "lidar correction", c_corr),
+                                   (v_sum, "sum", c_sum)):
+                line(step, t[1:], gaps(v)[:, a], name, a + 1, col, color, legendgroup=name,
+                     showlegend=(a == 0 and col == 1))
+            step.update_yaxes(title_text=AXES[a] if col == 1 else rpy[a], row=a + 1, col=col)
+        step.update_xaxes(title_text="time [s]", row=3, col=col)
+    step.update_layout(**{**layout, "height": 750})
+
+    rows, units = {}, {}
+    for col, (unit, names) in enumerate((("m", AXES), ("deg", rpy))):
+        for v, name in zip(columns[col], ("IMU", "lidar correction", "sum")):
+            for a in range(3):
+                rows[f"{name} {names[a]}"], units[f"{name} {names[a]}"] = v[ok][:, a], unit
+    html_out = para(
+        "Motion of the body from the previous scan to this one, in the previous body frame. <b>IMU preintegration</b> is the "
+        "integrated IMU data, completed with the start velocity and gravity of the previous "
+        "<code>FactorGraphState</code> so that it is a real motion. <b>Lidar correction</b> is the full requested "
+        "<code>&delta;</code>, and <b>sum</b> is the IMU motion followed by it. The correction is much smaller than the motion: "
+        "hide the other curves in the legend to see it."
+    ) + kv_table([("scans used", str(int(ok.sum()))),
+                  ("scans without matching data (state motion used)", str(int((~ok).sum())))]) + stats_table(rows, units)
+    figs = [step]
+    if gt is None or gt["t"].size < 4:
+        return title, html_out, figs
+
+    # Accumulate from the first state that ground truth covers
+    inside = np.flatnonzero((ts >= gt["t"][0]) & (ts <= gt["t"][-1]))
+    if inside.size < 3:
+        return title, html_out + "<p>No time overlap with ground truth.</p>", figs
+    lo, hi = inside[0], inside[-1]
+    tq = ts[lo:hi + 1]
+    nearest = np.clip(np.searchsorted(gt["t"], tq), 1, gt["t"].size - 1)
+    nearest -= (tq - gt["t"][nearest - 1]) < (gt["t"][nearest] - tq)
+    gt_pos = np.stack([np.interp(tq, gt["t"], gt["pos"][:, a]) for a in range(3)], axis=1)
+    gt_rot = quat_to_matrix(gt["quat"][nearest])
+    gt_pos, gt_rot = (gt_pos - gt_pos[0]) @ gt_rot[0], gt_rot[0].T @ gt_rot
+
+    tracks = [(name, color, *_accumulate(dr[lo:hi], dp[lo:hi])) for name, color, dr, dp in (
+        ("IMU preintegration", c_imu, imu_dr, imu_dp),
+        ("IMU + lidar correction", c_sum, sum_dr, sum_dp),
+        ("smoother state", c_state, state_dr, state_dp))]
+    unwrap = lambda m: np.degrees(np.unwrap(np.radians(matrix_to_rpy_deg(m)), axis=0))  # noqa: E731
+    gt_rpy = unwrap(gt_rot)
+    path = float(np.linalg.norm(np.diff(gt_pos, axis=0), axis=1).sum())
+
+    head = "".join(f"<th>{h}</th>" for h in ("accumulated", "position RMSE [m]", "final position error [m]",
+                                             "final, % of path", "rotation RMSE [deg]", "final rotation error [deg]"))
+    body = ""
+    for i, (names, gt_v, what) in enumerate(((AXES, gt_pos, "Position from start [m]"),
+                                             (rpy, gt_rpy, "Rotation from start [deg]"))):
+        fig = make_subplots(rows=3, cols=2, shared_xaxes=True, vertical_spacing=0.06, horizontal_spacing=0.08,
+                            column_titles=(what, "Error (accumulated − GT)"))
+        for a in range(3):
+            line(fig, tq - ts[0], gt_v[:, a], "ground truth", a + 1, 1, "black", legendgroup="gt", showlegend=(a == 0))
+            for name, color, rot, pos in tracks:
+                v = pos if i == 0 else unwrap(rot)
+                err = v[:, a] - gt_v[:, a]
+                line(fig, tq - ts[0], v[:, a], name, a + 1, 1, color, legendgroup=name, showlegend=(a == 0))
+                line(fig, tq - ts[0], err if i == 0 else wrap_deg(err), name, a + 1, 2, color, legendgroup=name,
+                     showlegend=False)
+            fig.update_yaxes(title_text=names[a], row=a + 1, col=1)
+        for col in (1, 2):
+            fig.update_xaxes(title_text="time [s]", row=3, col=col)
+        fig.update_layout(**{**layout, "height": 750})
+        figs.append(fig)
+    for name, _, rot, pos in tracks:
+        e = np.linalg.norm(pos - gt_pos, axis=1)
+        rel = np.einsum("nji,njk->nik", gt_rot, rot)
+        ang = np.degrees(np.arccos(np.clip((np.trace(rel, axis1=1, axis2=2) - 1) / 2, -1, 1)))
+        cells = (np.sqrt((e**2).mean()), e[-1], 100 * e[-1] / max(path, 1e-9), np.sqrt((ang**2).mean()), ang[-1])
+        body += f"<tr><td>{name}</td>" + "".join(f"<td>{fmt(c)}</td>" for c in cells) + "</tr>"
+    html_out += para(
+        "<b>Accumulated against ground truth</b> (second and third figure). The per-scan motions are chained from the first "
+        "scan, and ground truth is expressed relative to its own pose at that scan, so every curve starts at zero and no "
+        "alignment is fitted. A small orientation error at the start therefore grows with distance in all estimated curves."
+    ) + para(
+        "<b>Reading the accumulated sum:</b> mimosa applies only part of each <code>&delta;</code>, so the part that is left is "
+        "requested again at the next scan. Adding the full <code>&delta;</code> every time counts it repeatedly, so this curve "
+        "can drift away from ground truth even when mimosa is accurate. It is not mimosa's trajectory: that is the "
+        "<b>smoother state</b> curve, which accumulates the corrections that were really applied. The IMU curve is not "
+        "free-running either, because each step starts from the smoothed velocity and biases."
+    ) + f"<table><thead><tr>{head}</tr></thead><tbody>{body}</tbody></table>" + para(f"Ground-truth path length: {path:.1f} m.")
+    return title, html_out, figs
 
 
 def _index_stats(idx: np.ndarray) -> list[tuple[str, str]]:
@@ -520,12 +765,16 @@ def main() -> None:
     p.add_argument("--cloud-topic", default=CLOUD_TOPIC, help="PointCloud2 topic used for the rate section")
     p.add_argument("--state-topic", default=STATE_TOPIC)
     p.add_argument("--gt-topic", default=GT_TOPIC, help="ground-truth nav_msgs/Odometry ('' to disable)")
+    p.add_argument("--correction-topic", default=CORRECTION_TOPIC, help="LidarPoseCorrection topic ('' to disable)")
+    p.add_argument("--imu-delta-topic", default=IMU_DELTA_TOPIC, help="ImuDelta topic ('' to disable)")
     p.add_argument("--storage-id", default="auto", help="auto, mcap or sqlite3")
     p.add_argument("--embed-plotly", action="store_true", help="embed plotly.js (offline, +3.5 MB) instead of CDN")
     args = p.parse_args()
 
     bag = args.bag.resolve()
     topics = [args.state_topic] + ([args.gt_topic] if args.gt_topic else [])
+    verbose_topics = [t for t in (args.correction_topic, args.imu_delta_topic) if t]
+    topics += verbose_topics
     data, _ = read_bag(bag, args.storage_id, topics)
     cloud_t = read_cloud_stamps(bag, args.storage_id, args.cloud_topic)
     print(f"{args.cloud_topic}: {cloud_t.size} messages")
@@ -537,12 +786,19 @@ def main() -> None:
 
     state = extract_state(data[args.state_topic]) if data.get(args.state_topic) else None
     gt = extract_gt(data[args.gt_topic]) if args.gt_topic and data.get(args.gt_topic) else None
+    has_correction = args.correction_topic and data.get(args.correction_topic)
+    correction = extract_correction(data[args.correction_topic]) if has_correction else None
+    has_imu_delta = args.imu_delta_topic and data.get(args.imu_delta_topic)
+    imu_delta = extract_imu_delta(data[args.imu_delta_topic]) if has_imu_delta else None
     if not cloud_t.size and state is None:
         raise SystemExit("no lidar messages; nothing to report")
 
     bag_dir = bag.parent if bag.is_file() else bag
     out = args.output or bag_dir / "lidar_report.html"
-    write_html(out, bag, build_figures(cloud_t, state, gt, dict(cloud=args.cloud_topic, state=args.state_topic, gt=args.gt_topic)), missing, args.embed_plotly)
+    names = dict(cloud=args.cloud_topic, state=args.state_topic, gt=args.gt_topic, correction=args.correction_topic,
+                 imu_delta=args.imu_delta_topic)
+    notes = [f"{t} (needs a MIMOSA build with -DMIMOSA_VERBOSE=ON)" if t in verbose_topics else t for t in missing]
+    write_html(out, bag, build_figures(cloud_t, state, gt, correction, imu_delta, names), notes, args.embed_plotly)
     print(f"wrote {out}")
 
 

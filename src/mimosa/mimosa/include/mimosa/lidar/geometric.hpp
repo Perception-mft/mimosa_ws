@@ -25,6 +25,7 @@
 #include "mimosa/stopwatch.hpp"
 #include "mimosa/utils.hpp"
 #include "mimosa_msgs/msg/lidar_geometric_debug.hpp"
+#include "mimosa_msgs/msg/lidar_pose_correction.hpp"
 
 // ROS
 #include <geometry_msgs/msg/pose_array.hpp>
@@ -63,6 +64,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_sm_cloud_ds_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_sm_correspondances_ma_;
   rclcpp::Publisher<mimosa_msgs::msg::LidarGeometricDebug>::SharedPtr pub_debug_;
+  rclcpp::Publisher<mimosa_msgs::msg::LidarPoseCorrection>::SharedPtr pub_pose_correction_;
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_map_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_localizability_marker_array_;
   rclcpp::Publisher<visualization_msgs::msg::MarkerArray>::SharedPtr pub_degen_marker_array_;
@@ -71,6 +73,7 @@ private:
   void fillMarkerArray(
     const ICPFactor & factor, visualization_msgs::msg::MarkerArray & ma, const std::string & frame_id,
     const double ts);
+  void publishPoseCorrection(const bool valid, const V6D & delta, const V6D & std_devs);
   void downsample(
     const pcl::PointCloud<Point> & input_cloud, pcl::PointCloud<Point> & output_cloud,
     const double leaf_size, const size_t max_points_per_voxel = 20,

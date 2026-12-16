@@ -32,6 +32,11 @@ Geometric::Geometric(rclcpp::Node & pnh)
   pub_sm_correspondances_ma_ =
     pnh.create_publisher<visualization_msgs::msg::MarkerArray>("lidar/geometric/sm_correspondances_ma", 1);
   pub_debug_ = pnh.create_publisher<mimosa_msgs::msg::LidarGeometricDebug>("lidar/geometric/debug", 1);
+#ifdef MIMOSA_VERBOSE
+  // Verbose builds only (-DMIMOSA_VERBOSE=ON): the pose correction is neither computed nor published otherwise.
+  pub_pose_correction_ = pnh.create_publisher<mimosa_msgs::msg::LidarPoseCorrection>(
+    "lidar/geometric/pose_correction", 10);
+#endif
   pub_map_ = pnh.create_publisher<sensor_msgs::msg::PointCloud2>("lidar/geometric/map", 1);
   pub_localizability_marker_array_ = pnh.create_publisher<visualization_msgs::msg::MarkerArray>(
     "lidar/geometric/localizability_marker_array", rclcpp::QoS(1).transient_local());
@@ -198,6 +203,14 @@ void Geometric::getFactors(
   // The factor_ is linearized so that localizability can be computed
   auto tmp = factor_->linearize(values);
 
+  // This has to be read before the optimizer linearizes the factor again at another pose
+  V6D pose_correction, pose_correction_std_devs;
+  bool pose_correction_valid = false;
+  if (pub_pose_correction_) {
+    pose_correction_valid =
+      factor_->computePoseCorrection(pose_correction, pose_correction_std_devs);
+  }
+
   if (pub_sm_correspondances_ma_->get_subscription_count()) {
     visualization_msgs::msg::MarkerArray ma;
     fillMarkerArray(*factor_, ma, config.map_frame, ts_);
@@ -323,6 +336,10 @@ void Geometric::getFactors(
       default:
         break;
     }
+  }
+
+  if (pub_pose_correction_) {
+    publishPoseCorrection(pose_correction_valid, pose_correction, pose_correction_std_devs);
   }
 
   graph.add(factor_);
@@ -513,6 +530,21 @@ void Geometric::updateMap(const gtsam::Key key, const gtsam::Values & values)
     pub_keyframe_poses_->publish(keyframe_poses_);
   }
   debug_msg_.t_update_map = sw.elapsedMs();
+}
+
+void Geometric::publishPoseCorrection(
+  const bool valid, const V6D & delta, const V6D & std_devs)
+{
+  mimosa_msgs::msg::LidarPoseCorrection msg;
+  msg.header.stamp = toStamp(ts_);
+  msg.header.frame_id = config.body_frame;
+  msg.valid = valid;
+  msg.n_correspondances = debug_msg_.n_correspondances;
+  convert(gtsam::Point3(delta.head<3>()), msg.rotation);
+  convert(gtsam::Point3(delta.tail<3>()), msg.translation);
+  convert(gtsam::Point3(std_devs.head<3>()), msg.rotation_std_dev);
+  convert(gtsam::Point3(std_devs.tail<3>()), msg.translation_std_dev);
+  pub_pose_correction_->publish(msg);
 }
 
 void Geometric::publishDebug()

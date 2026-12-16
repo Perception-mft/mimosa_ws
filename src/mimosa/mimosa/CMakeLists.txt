@@ -41,8 +41,9 @@ file(GLOB_RECURSE MIMOSA_SOURCES CONFIGURE_DEPENDS
 add_library(${PROJECT_NAME}_lib ${MIMOSA_SOURCES})
 target_compile_features(${PROJECT_NAME}_lib PUBLIC cxx_std_17)
 target_compile_definitions(${PROJECT_NAME}_lib PUBLIC USE_OPENMP=1)
-# Verbose output, independent of the build type: publishes /mast/navigation/status.
-option(MIMOSA_VERBOSE "Publish the navigation system status" OFF)
+# Verbose output, independent of the build type: publishes /mast/navigation/status,
+# lidar/geometric/pose_correction and lidar/manager/imu_prediction.
+option(MIMOSA_VERBOSE "Publish the navigation system status, the LiDAR pose correction and the IMU prediction" OFF)
 if(MIMOSA_VERBOSE)
   target_compile_definitions(${PROJECT_NAME}_lib PRIVATE MIMOSA_VERBOSE)
 endif()
