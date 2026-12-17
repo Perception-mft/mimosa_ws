@@ -207,13 +207,16 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-# Read a dotted key (e.g. imu.topic) from the profile's hardware_params.yaml.
+# Read a dotted key (e.g. imu.topic or lidars.0.topic) from the profile's hardware_params.yaml.
 hardware_param() {
   python3 - "$HARDWARE_PARAMS" "$1" <<'PY'
 import sys, yaml
 value = yaml.safe_load(open(sys.argv[1])) or {}
 for key in sys.argv[2].split("."):
-    value = value.get(key) if isinstance(value, dict) else None
+    if isinstance(value, list):
+        value = value[int(key)] if key.isdigit() and int(key) < len(value) else None
+    else:
+        value = value.get(key) if isinstance(value, dict) else None
 print("" if value is None else value)
 PY
 }
@@ -221,7 +224,9 @@ PY
 mimosa_prefix=$(ros2 pkg prefix mimosa 2>/dev/null || true)
 HARDWARE_PARAMS="$mimosa_prefix/share/mimosa/config/$PROFILE/hardware_params.yaml"
 [[ -f "$HARDWARE_PARAMS" ]] || die "hardware_params.yaml not found for profile '$PROFILE': $HARDWARE_PARAMS"
-LIDAR_TOPIC=$(hardware_param lidar.topic) || die "could not read lidar.topic from $HARDWARE_PARAMS"
+LIDAR_TOPIC=$(hardware_param lidars.0.topic) || die "could not read the lidar topic from $HARDWARE_PARAMS"
+[[ -n "$LIDAR_TOPIC" ]] || LIDAR_TOPIC=$(hardware_param lidar.topic)  # older profiles have a single lidar entry
+[[ -n "$LIDAR_TOPIC" ]] || echo "Warning: no lidar topic in $HARDWARE_PARAMS; the lidar report will have no timing section" >&2
 IMU_TOPIC=$(hardware_param imu.topic) || die "could not read imu.topic from $HARDWARE_PARAMS"
 [[ -n "$IMU_TOPIC" ]] || die "imu.topic is empty in $HARDWARE_PARAMS"
 

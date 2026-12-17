@@ -98,6 +98,15 @@ void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
       throw std::runtime_error("Unsupported point type");
   }
 
+  // IMU data can arrive later than the scan it covers. Deskewing needs samples up to the scan end,
+  // and without any sample after the previous state the IMU lookup throws and kills the node.
+  if (!imu_manager_->waitForMeasurementsUpTo(corrected_ts_)) {
+    logger_->warn(
+      "No IMU data up to the scan end ts {} within {} s. Skipping this scan", corrected_ts_,
+      imu_manager_->config().max_measurement_wait);
+    return;
+  }
+
   // The first scan is used to initialize the LiDAR pipeline and is not deskewed. The graph may
   // already have been initialized by a later IMU sample, so looking up the scan-start state here
   // can otherwise request a timestamp older than the graph's first state and abort the process.

@@ -3,7 +3,6 @@
 
 import argparse
 from dataclasses import dataclass, field
-from html import escape
 import math
 from pathlib import Path
 import struct
@@ -12,6 +11,8 @@ import warnings
 
 import numpy as np
 from rosbags.highlevel import AnyReader
+
+import report_style as style
 
 
 SEC2NANOSEC = 1_000_000_000
@@ -25,14 +26,13 @@ IMU_MSGTYPE = "sensor_msgs/msg/Imu"
 DEFAULT_TOPIC = "/lester/imu/data"
 DEFAULT_BIAS_TOPIC = "/mimosa_node/graph/debug"
 DEFAULT_LONG_TERM_BIAS_TOPIC = "/sensing/imu/imu_error_components/bias_long_term"
-# (title, unit, estimate field in GraphManagerDebug, injected field in Imu)
+RAD2DEG = 180.0 / math.pi
+# (title, plot unit, plot units per SI unit, estimate field in GraphManagerDebug, injected field in Imu)
 BIAS_KINDS = (
-    ("Accelerometer", "m/s²", "acc_bias", "linear_acceleration"),
-    ("Gyroscope", "rad/s", "gyro_bias", "angular_velocity"),
+    ("Accelerometer", "m/s²", 1.0, "acc_bias", "linear_acceleration"),
+    ("Gyroscope", "deg/s", RAD2DEG, "gyro_bias", "angular_velocity"),
 )
 AXES = "xyz"
-AXIS_COLORS = {"x": "#d62728", "y": "#2ca02c", "z": "#1f77b4"}
-MARKER_SIZE = 4
 PROGRESS_INTERVAL_S = 2.0
 
 
@@ -49,11 +49,10 @@ class ReportOptions:
 
     @property
     def output_path(self) -> Path:
-        bag_name = self.bag.name if self.bag.is_dir() else self.bag.stem
         if self.output is not None:
             return self.output
         bag_dir = self.bag if self.bag.is_dir() else self.bag.parent
-        return bag_dir / f"{bag_name}_imu_report.html"
+        return bag_dir / "imu_report.html"
 
     @classmethod
     def from_cli(cls):
@@ -65,7 +64,7 @@ class ReportOptions:
         parser.add_argument("--duration", type=float, metavar="SECONDS")
         parser.add_argument("--bins", type=int, help="number of histogram bins")
         parser.add_argument("-o", "--output", type=Path,
-                            help="HTML path (default: <bag_dir>/<bag_name>_imu_report.html)")
+                            help="HTML path (default: <bag_dir>/imu_report.html)")
         parser.add_argument("--bias-topic", default=DEFAULT_BIAS_TOPIC,
                             help="MIMOSA GraphManagerDebug topic with the estimated biases")
         parser.add_argument("--long-term-bias-topic", default=DEFAULT_LONG_TERM_BIAS_TOPIC,
@@ -243,110 +242,123 @@ class ImuReport:
     def __init__(self, options: ReportOptions):
         self.options = options
 
-    def build_figure(self, samples: ImuSamples, estimate: BiasSeries | None = None,
-                     long_term: BiasSeries | None = None):
-        try:
-            import plotly.graph_objects as go
-            from plotly.subplots import make_subplots
-        except ImportError as error:
-            raise RuntimeError("plotting requires the plotly package") from error
-
-        titles = [
-            "Message rate distribution",
-            "Message rate: 1/Δt",
-            "Message interval: Δt[i] = t[i] − t[i−1]",
-            "First difference: Δt[i] − Δt[i−1]",
-            "Second difference: Δt[i] − 2Δt[i−1] + Δt[i−2]",
-        ]
-        titles += [title for axis in AXES.upper() for title in
-                   (f"Linear acceleration {axis}", f"Angular velocity {axis}")]
-        rows = 8
+    def build_sections(self, samples: ImuSamples, estimate: BiasSeries | None = None,
+                       long_term: BiasSeries | None = None) -> list[style.Section]:
+        sections = [self._timing_section(samples), self._measurement_section(samples)]
         if estimate is not None:
-            rows += 3
-            for axis_index, axis in enumerate(AXES):
-                for kind, (name, unit, _, _) in enumerate(BIAS_KINDS):
-                    value = ("not recorded" if long_term is None else
-                             f"{long_term.values[kind][:, axis_index].mean():+.4g} {unit}")
-                    titles.append(f"{name} bias {axis.upper()}<br>long-term bias: {value}")
-        height = 325 * rows
-        figure = make_subplots(
-            rows=rows, cols=2,
-            specs=[[{"colspan": 2}, None] for _ in range(5)] + [[{}, {}] for _ in range(rows - 5)],
-            subplot_titles=titles, vertical_spacing=117 / height,
-        )
+            sections.append(self._bias_section(estimate, long_term))
+        return sections
+
+    def _measurement_section(self, samples: ImuSamples) -> style.Section:
+        t = np.asarray(samples.elapsed_s)
+        kinds = ((samples.linear_acceleration, "Acceleration", "m/s²", 1.0),
+                 (samples.angular_velocity, "Angular velocity", "deg/s", RAD2DEG))
+        fig = style.panels(3, 2, [f"{name} {axis.upper()}" for axis in AXES for _, name, _, _ in kinds])
+        for row, axis in enumerate(AXES, start=1):
+            for col, (vectors, name, unit, scale) in enumerate(kinds, start=1):
+                style.add_points(fig, t, np.asarray(vectors[axis]) * scale, "measured", row, col, style.BLUE,
+                                 size=3, legend=False)
+                fig.update_yaxes(title_text=f"{name.lower()} {axis.upper()} [{unit}]", row=row, col=col)
+        return style.Section(
+            "What the IMU measured",
+            "Acceleration and rotation speed on each IMU axis.",
+            [style.Plot("Acceleration and angular velocity",
+                        "Every point is one message, so the thickness of the band is vibration and noise. At rest and "
+                        "level, acceleration Z sits near 9.8 m/s² (gravity) and everything else near zero.", fig)],
+            details=style.used_topics((self.options.topic, "sensor_msgs/Imu")))
+
+    def _bias_section(self, estimate: BiasSeries, long_term: BiasSeries | None) -> style.Section:
+        titles = []
+        for index, axis in enumerate(AXES):
+            for kind, (name, unit, scale, _, _) in enumerate(BIAS_KINDS):
+                title = f"{name} bias {axis.upper()}"
+                if long_term is not None:
+                    title += f"   (injected {long_term.values[kind][:, index].mean() * scale:+.3g} {unit})"
+                titles.append(title)
+        fig = style.panels(3, 2, titles)
+        for row in range(1, 4):
+            for col, (_, unit, scale, _, _) in enumerate(BIAS_KINDS, start=1):
+                style.add_points(fig, estimate.elapsed_s, estimate.values[col - 1][:, row - 1] * scale,
+                               "MIMOSA estimate", row, col, style.BLUE)
+                if long_term is not None:
+                    style.add_points(fig, long_term.elapsed_s, long_term.values[col - 1][:, row - 1] * scale,
+                                   "injected long-term bias (truth)", row, col, style.INK, size=2)
+                fig.update_yaxes(title_text=f"{'accel' if col == 1 else 'gyro'} bias {AXES[row - 1].upper()} [{unit}]", row=row, col=col)
+        caption = ("The closer the blue points get to the black ones, the better MIMOSA learned the bias."
+                   if long_term is not None else
+                   "The injected bias was not recorded in this bag, so only the estimate is shown. "
+                   "A good estimate settles to a steady value.")
+        topics = [(self.options.bias_topic, "MIMOSA estimate")]
+        if long_term is not None:
+            topics.append((self.options.long_term_bias_topic, "injected long-term bias"))
+        return style.Section(
+            "Did MIMOSA find the IMU bias?",
+            "A bias is a constant offset the sensor adds to every reading. MIMOSA has to estimate it and remove it.",
+            [style.Plot("Estimated bias", caption + " Each panel has its own scale.", fig)],
+            details=style.used_topics(*topics) + "<p>Only the long-term bias is drawn as truth. The estimate also "
+                    "absorbs the other slowly changing IMU errors, so a small offset is expected.</p>")
+
+    def _timing_section(self, samples: ImuSamples) -> style.Section:
+        import plotly.graph_objects as go
+
+        t = np.asarray(samples.elapsed_s)
         rates_hz, intervals_ms, first_diff_ms, second_diff_ms = samples.timing_series()
-        histogram_options = {} if self.options.bins is None else {"nbinsx": self.options.bins}
-        figure.add_trace(go.Histogram(x=rates_hz[np.isfinite(rates_hz)], name="Message rate",
-                                     **histogram_options), row=1, col=1)
-        figure.update_xaxes(title_text="Rate [Hz]", row=1, col=1)
-        figure.update_yaxes(title_text="Message count", row=1, col=1)
-        for row, offset, values, name, unit in (
-            (2, 1, rates_hz, "Message rate", "Hz"),
-            (3, 1, intervals_ms, "Δt", "ms"),
-            (4, 2, first_diff_ms, "First difference of Δt", "ms"),
-            (5, 3, second_diff_ms, "Second difference of Δt", "ms"),
+        median_ms = float(np.median(intervals_ms))
+        late = intervals_ms > style.LATE_FACTOR * median_ms
+        valid = np.isfinite(rates_hz)
+
+        fig = style.panels(2, 2, ["Time between messages Δt", "Message rate 1/Δt",
+                                  "Change of Δt from one message to the next", "Change of that change"])
+        rate = float(np.median(rates_hz[valid])) if valid.any() else 1.0
+        tolerance_ms = max(0.1 * median_ms, 1e-3)
+        for row, col, offset, values, name, unit, half_span in (
+            (1, 1, 1, intervals_ms, "Δt", "ms", tolerance_ms), (1, 2, 1, rates_hz, "rate", "Hz", 0.1 * rate),
+            (2, 1, 2, first_diff_ms, "change of Δt", "ms", tolerance_ms), (2, 2, 3, second_diff_ms, "2nd change of Δt", "ms", tolerance_ms),
         ):
-            figure.add_trace(go.Scattergl(x=samples.elapsed_s[offset:], y=values,
-                                         mode="markers", marker={"size": MARKER_SIZE},
-                                         name=name), row=row, col=1)
-            figure.update_yaxes(title_text=f"{name} [{unit}]", row=row, col=1)
-        for row, axis in enumerate(AXES, start=6):
-            for col, values, name, unit in (
-                (1, samples.linear_acceleration[axis], "Linear acceleration", "m/s²"),
-                (2, samples.angular_velocity[axis], "Angular velocity", "rad/s"),
-            ):
-                figure.add_trace(go.Scattergl(
-                    x=samples.elapsed_s, y=values, mode="markers",
-                    marker={"color": AXIS_COLORS[axis], "size": MARKER_SIZE},
-                    name=f"{name} {axis}"), row=row, col=col)
-                figure.update_yaxes(title_text=unit, row=row, col=col)
+            style.timing_panel(fig, row, col, t[offset:], values, name, unit, half_span, late[offset - 1:])
 
-        if estimate is not None:
-            for row, axis in enumerate(AXES, start=9):
-                for col, (_, unit, _, _) in enumerate(BIAS_KINDS, start=1):
-                    figure.add_trace(go.Scattergl(
-                        x=estimate.elapsed_s, y=estimate.values[col - 1][:, row - 9],
-                        mode="lines", line={"color": AXIS_COLORS[axis]},
-                        name="MIMOSA estimate"), row=row, col=col)
-                    if long_term is not None:
-                        figure.add_trace(go.Scattergl(
-                            x=long_term.elapsed_s, y=long_term.values[col - 1][:, row - 9],
-                            mode="lines", line={"color": "black", "dash": "dash"},
-                            name="Long-term bias"), row=row, col=col)
-                    figure.update_yaxes(title_text=unit, exponentformat="e", row=row, col=col)
-
-        # x is the rate histogram; x2 is the first time axis.
-        for row in range(2, rows + 1):
-            for col in ((1, 2) if row >= 6 else (1,)):
-                figure.update_xaxes(matches="x2", title_text="Header time from earliest topic message [s]",
-                                    row=row, col=col)
-        header_span_s = (max(samples.timestamps_ns) - min(samples.timestamps_ns)) * NANOSEC2SEC
-        invalid_rates = int(np.count_nonzero(~np.isfinite(rates_hz)))
-        figure.update_layout(
-            title={"text": (
-                f"IMU report: {escape(self.options.bag.name)} — {escape(self.options.topic)}<br>"
-                f"<sup>{len(samples.timestamps_ns):,} messages | Selected header span: {header_span_s:.3f} s | "
-                f"header timestamps only<br>"
-                f"Bias plots: solid = MIMOSA estimate, dashed black = injected long-term bias<br>"
-                f"Nonpositive intervals omitted from rate plots: {invalid_rates}</sup>"), "x": 0.5},
-            height=height, margin={"t": 150}, template="plotly_white",
-            hovermode="x unified", showlegend=False,
-        )
-        return figure
+        histogram = style.panels(1, 1, ["Number of messages at each rate (log scale)"], x_title="rate [Hz]",
+                                 panel_height=240)
+        low, high = style.readable_range(rates_hz, 0.1 * rate)
+        bins = ({"nbinsx": self.options.bins} if self.options.bins is not None else
+                {"xbins": {"start": low, "end": high, "size": (high - low) / 60}})
+        histogram.add_trace(go.Histogram(x=rates_hz[valid], marker={"color": style.BLUE, "cornerradius": 4},
+                                         showlegend=False, hovertemplate="%{y:,} messages<extra></extra>", **bins))
+        histogram.update_xaxes(range=[low, high])
+        # Start below 1 so that a bar with a single message still has a height
+        histogram.update_yaxes(type="log", title_text="number of messages", nticks=None, dtick=1,
+                               range=[-0.5, np.log10(max(valid.sum(), 1)) + 0.3])
+        histogram.update_layout(bargap=0.08, margin={"t": 44}, height=340)
+        return style.Section(
+            "Did the messages arrive on time?",
+            "Timing from the message header stamps only.",
+            [style.Plot("Timing of every message",
+                        "Healthy timing is a flat blue row in every panel. Red points are late messages: at least one "
+                        "message before them is probably missing.", fig),
+             style.Plot("Rate distribution",
+                        "Healthy timing is a single bar. The log scale keeps even one slow message visible.", histogram)],
+            chips=style.timing_chips(intervals_ms / 1e3, "messages"),
+            details=style.used_topics((self.options.topic, "header stamps")) +
+            f"<p>A message is late when Δt is more than {style.LATE_FACTOR:g} times the median Δt. The lower panels show "
+            "Δt[i] − Δt[i−1] and Δt[i] − 2Δt[i−1] + Δt[i−2]. Messages with a repeated or backward stamp have no rate "
+            "and are left out of the rate plots.</p>")
 
     def run(self) -> Path:
         samples = ImuBagReader(self.options).read()
         print("Building plots ...", flush=True)
         estimate = read_bias(self.options, self.options.bias_topic,
-                             tuple(kind[2] for kind in BIAS_KINDS), samples)
+                             tuple(kind[3] for kind in BIAS_KINDS), samples)
         long_term = None if estimate is None else read_bias(
             self.options, self.options.long_term_bias_topic,
-            tuple(kind[3] for kind in BIAS_KINDS), samples)
-        figure = self.build_figure(samples, estimate, long_term)
+            tuple(kind[4] for kind in BIAS_KINDS), samples)
+        sections = self.build_sections(samples, estimate, long_term)
         output = self.options.output_path
-        output.parent.mkdir(parents=True, exist_ok=True)
         print(f"Writing HTML to {output.resolve()} ...", flush=True)
-        figure.write_html(output, include_plotlyjs=True)
+        duration_s = samples.elapsed_s[-1] - samples.elapsed_s[0]
+        missing = [] if estimate is not None else [f"{self.options.bias_topic} (MIMOSA bias estimate)"]
+        style.write_page(output, "IMU report",
+                         f"{self.options.bag.resolve().name} · {self.options.topic} · {duration_s:.1f} s",
+                         sections, missing=missing)
         print(f"Read {len(samples.timestamps_ns):,} messages from {self.options.topic} "
               f"({samples.elapsed_s[0]:.3f}–{samples.elapsed_s[-1]:.3f} s)")
         print(f"Saved interactive report to {output.resolve()}")

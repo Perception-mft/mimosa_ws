@@ -129,6 +129,7 @@ void Manager::callback(const sensor_msgs::msg::Imu::ConstSharedPtr msg)
       propagate = true;
     }
   }
+  buffer_cv_.notify_all();
 
   if (measurement_callback_) {
     measurement_callback_(ts);
@@ -480,6 +481,14 @@ void Manager::getInterpolatedMeasurements(
   // but that is ok since this is extremely cheap and almost never happens.
 }
 
+bool Manager::waitForMeasurementsUpTo(const double ts)
+{
+  std::unique_lock<std::mutex> lock(buffer_mutex_);
+  return buffer_cv_.wait_for(
+    lock, std::chrono::duration<double>(config_.max_measurement_wait),
+    [&] { return !buffer_.empty() && buffer_.back().first >= ts; });
+}
+
 size_t Manager::getNumMeasurementsBetween(const double t1, const double t2)
 {
   std::lock_guard<std::mutex> lock(buffer_mutex_);
@@ -680,6 +689,7 @@ void declare_config(ManagerConfig & config)
         config.pose_init_max_gravity_error, "pose_init_max_gravity_error", "m/s^2");
       field(config.interpolation_max_ts_diff, "interpolation_max_ts_diff", "s");
       field(config.extrapolation_max_ts_diff, "extrapolation_max_ts_diff", "s");
+      field(config.max_measurement_wait, "max_measurement_wait", "s");
       field(config.acc_scale_factor, "acc_scale_factor");
       field(config.max_acceleration_magnitude, "max_acceleration_magnitude", "m/s^2");
       enum_field(
@@ -697,6 +707,7 @@ void declare_config(ManagerConfig & config)
   check(config.pose_init_max_gravity_error, GT, 0.0, "pose_init_max_gravity_error");
   check(config.interpolation_max_ts_diff, GT, 0.005, "interpolation_max_ts_diff");
   check(config.extrapolation_max_ts_diff, GT, 0.005, "extrapolation_max_ts_diff");
+  check(config.max_measurement_wait, GE, 0.0, "max_measurement_wait");
   check(config.acc_scale_factor, GE, 1.0, "acc_scale_factor");
   check(config.acc_scale_factor, LT, 10.0, "acc_scale_factor");
   check(config.max_acceleration_magnitude, GE, 0.0, "max_acceleration_magnitude");

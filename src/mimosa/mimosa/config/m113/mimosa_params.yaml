@@ -16,6 +16,7 @@ imu:
     pose_init_max_gravity_error: 1.0 # [m/s^2]
     interpolation_max_ts_diff: 1 #s
     extrapolation_max_ts_diff: 0.15 #s
+    max_measurement_wait: 0.5 #s, how long a lidar scan waits for late imu data before it is skipped
     acc_scale_factor: 1 # Scales the accelerometer measurement. Default is 1, which means no scaling. Livox typically reports acc in g, so we need to scale it to m/s^2
     max_acceleration_magnitude: 50 # [m/s^2] Drop acceleration spikes that are not physically plausible for the UGV
     initial_yaw: simulation #configuration use initial_yaw_deg, or simulation to use the yaw from the simulation. If using simulation, then the initial yaw will be set to the yaw of the first IMU message received.
@@ -120,8 +121,8 @@ lidar:
       convergence_criterion: 0.0001
       max_num_threads: 0
       deskew: true
-      lidar_pose_translation_std_dev: 0.2
-      lidar_pose_rotation_std_dev_deg: 0.3
+      lidar_pose_translation_std_dev: 0.001
+      lidar_pose_rotation_std_dev_deg: 0.001
       lidar_information_weight: 1.0
       reg_4_dof: false
       project_on_degneneracy: false

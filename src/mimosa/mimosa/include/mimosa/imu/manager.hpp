@@ -27,6 +27,7 @@
 #include <gtsam/slam/BetweenFactor.h>
 
 // C++
+#include <condition_variable>
 #include <deque>
 #include <optional>
 
@@ -74,6 +75,7 @@ struct ManagerConfig
   float pose_init_max_gravity_error = 1.0; // m/s^2
   float interpolation_max_ts_diff = 0.01;  // s
   float extrapolation_max_ts_diff = 0.01;  // s
+  float max_measurement_wait = 0.5;        // s; how long a sensor waits for late IMU data
   float acc_scale_factor = 1.0;            // used only when IMU measurements are in units of g
   float max_acceleration_magnitude = 0.0;  // m/s^2; zero disables the limit
   InitialYawSource initial_yaw = InitialYawSource::CONFIGURATION;
@@ -97,6 +99,7 @@ private:
   // Member variables
   ImuBuffer buffer_;
   std::mutex buffer_mutex_;
+  std::condition_variable buffer_cv_;  // notified whenever a sample is added to buffer_
   std::optional<double> orientation_yaw_;
   bool has_recieved_first_message_ = false;
   std::shared_ptr<gtsam::PreintegrationParams> preintegrator_params_;
@@ -159,6 +162,9 @@ public:
   void getInterpolatedMeasurements(
     const double ts_start, const double ts_end, ImuBuffer & measurements,
     const bool dont_interpolate_first_measurement = false);
+  // Block until the buffer reaches ts, for at most config_.max_measurement_wait. Returns false on
+  // timeout. Must not be called from the IMU callback or while holding a lock that it needs.
+  bool waitForMeasurementsUpTo(const double ts);
   size_t getNumMeasurementsBetween(const double t1, const double t2);
   void addImuFactor(
     const double ts_0, const double ts_1, const gtsam::imuBias::ConstantBias & bias_0,
