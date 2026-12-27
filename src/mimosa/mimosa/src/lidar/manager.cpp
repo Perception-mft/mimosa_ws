@@ -179,17 +179,26 @@ void Manager::callback(const sensor_msgs::msg::PointCloud2::ConstSharedPtr msg)
     // Unlike propagated_state_, these values include the LiDAR correction from GTSAM.
     mimosa_msgs::msg::FactorGraphState factor_graph_state;
     factor_graph_state.header.stamp = toStamp(corrected_ts_);
-    factor_graph_state.header.frame_id = config_.base.map_frame;
+    const auto & preintegration = imu_manager_->config().preintegration;
+    const gtsam::Unit3 & gravity = opt_values.at<gtsam::Unit3>(G(0));
+    gtsam::Rot3 R_O_W;  // output frame O: the map, or the levelled navigation frame
+    if (preintegration.use_estimated_gravity) {
+      R_O_W = levellingRotation(gravity, preintegration.gravity);
+      factor_graph_state.header.frame_id = imu_manager_->config().navigation_frame;
+    } else {
+      factor_graph_state.header.frame_id = config_.base.map_frame;
+    }
     factor_graph_state.state_index = new_key_;
-    convert(opt_values.at<gtsam::Pose3>(X(new_key_)), factor_graph_state.pose);
-    convert(opt_values.at<V3D>(V(new_key_)), factor_graph_state.velocity);
+    convert(
+      gtsam::Pose3(R_O_W, V3D::Zero()) * opt_values.at<gtsam::Pose3>(X(new_key_)),
+      factor_graph_state.pose);
+    convert(V3D(R_O_W * opt_values.at<V3D>(V(new_key_))), factor_graph_state.velocity);
     const auto & optimized_bias =
       opt_values.at<gtsam::imuBias::ConstantBias>(B(new_key_));
     convert(optimized_bias.accelerometer(), factor_graph_state.accelerometer_bias);
     convert(optimized_bias.gyroscope(), factor_graph_state.gyroscope_bias);
     convert(
-      opt_values.at<gtsam::Unit3>(G(0)).unitVector() *
-        imu_manager_->config().preintegration.gravity.norm(),
+      V3D(R_O_W * (gravity.unitVector() * preintegration.gravity.norm())),
       factor_graph_state.gravity);
     convert(
       prev_state_.navState().pose().between(opt_values.at<gtsam::Pose3>(X(new_key_))),

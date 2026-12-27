@@ -581,14 +581,20 @@ void Manager::addImuFactorAndGetNavState(
   // emitted before the factor is handed to the smoother, so it never contains an optimized state.
   mimosa_msgs::msg::FactorGraphState factor_graph_state;
   factor_graph_state.header.stamp = toStamp(ts_1);
-  factor_graph_state.header.frame_id = config_.map_frame;
+  gtsam::Rot3 R_O_W;  // output frame O: the map, or the levelled navigation frame
+  if (config_.preintegration.use_estimated_gravity) {
+    R_O_W = levellingRotation(state_0.gravity(), config_.preintegration.gravity);
+    factor_graph_state.header.frame_id = config_.navigation_frame;
+  } else {
+    factor_graph_state.header.frame_id = config_.map_frame;
+  }
   factor_graph_state.state_index = key_1;
-  convert(ns_1.pose(), factor_graph_state.pose);
-  convert(ns_1.velocity(), factor_graph_state.velocity);
+  convert(gtsam::Pose3(R_O_W, V3D::Zero()) * ns_1.pose(), factor_graph_state.pose);
+  convert(V3D(R_O_W * ns_1.velocity()), factor_graph_state.velocity);
   convert(state_0.imuBias().accelerometer(), factor_graph_state.accelerometer_bias);
   convert(state_0.imuBias().gyroscope(), factor_graph_state.gyroscope_bias);
   convert(
-    state_0.gravity().unitVector() * config_.preintegration.gravity.norm(),
+    V3D(R_O_W * (state_0.gravity().unitVector() * config_.preintegration.gravity.norm())),
     factor_graph_state.gravity);
   convert(state_0.navState().pose().between(ns_1.pose()), factor_graph_state.pose_delta);
   pub_factor_graph_state_->publish(factor_graph_state);
@@ -672,6 +678,7 @@ void declare_config(ManagerConfig & config)
 
   field(config.logs_directory, "logs_directory", "directory_path");
   field(config.map_frame, "map_frame", "str");
+  field(config.navigation_frame, "navigation_frame", "str");
   field(config.body_frame, "body_frame", "str");
   {
     NameSpace ns("imu");

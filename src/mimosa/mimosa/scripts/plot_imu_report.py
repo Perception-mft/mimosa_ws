@@ -26,6 +26,8 @@ IMU_MSGTYPE = "sensor_msgs/msg/Imu"
 DEFAULT_TOPIC = "/lester/imu/data"
 DEFAULT_BIAS_TOPIC = "/mimosa_node/graph/debug"
 DEFAULT_LONG_TERM_BIAS_TOPIC = "/sensing/imu/imu_error_components/bias_long_term"
+DEFAULT_SHORT_TERM_BIAS_TOPIC = "/sensing/imu/imu_error_components/bias_short_term"
+DEFAULT_ERROR_TOPIC = "/sensing/imu/imu_error_values"
 RAD2DEG = 180.0 / math.pi
 # (title, plot unit, plot units per SI unit, estimate field in GraphManagerDebug, injected field in Imu)
 BIAS_KINDS = (
@@ -46,6 +48,8 @@ class ReportOptions:
     output: Path | None = None
     bias_topic: str = DEFAULT_BIAS_TOPIC
     long_term_bias_topic: str = DEFAULT_LONG_TERM_BIAS_TOPIC
+    short_term_bias_topic: str = DEFAULT_SHORT_TERM_BIAS_TOPIC
+    error_topic: str = DEFAULT_ERROR_TOPIC
 
     @property
     def output_path(self) -> Path:
@@ -69,6 +73,10 @@ class ReportOptions:
                             help="MIMOSA GraphManagerDebug topic with the estimated biases")
         parser.add_argument("--long-term-bias-topic", default=DEFAULT_LONG_TERM_BIAS_TOPIC,
                             help="Imu topic with the injected long-term bias")
+        parser.add_argument("--short-term-bias-topic", default=DEFAULT_SHORT_TERM_BIAS_TOPIC,
+                            help="Imu topic with the injected short-term bias")
+        parser.add_argument("--error-topic", default=DEFAULT_ERROR_TOPIC,
+                            help="Imu topic with the total injected error (all components)")
         args = parser.parse_args()
         if not args.bag.exists():
             parser.error(f"bag path does not exist: {args.bag}")
@@ -79,7 +87,8 @@ class ReportOptions:
         if args.bins is not None and args.bins < 1:
             parser.error("--bins must be at least 1")
         return cls(args.bag, args.topic, args.start_time, args.duration,
-                   args.bins, args.output, args.bias_topic, args.long_term_bias_topic)
+                   args.bins, args.output, args.bias_topic, args.long_term_bias_topic,
+                   args.short_term_bias_topic, args.error_topic)
 
 
 @dataclass
@@ -211,14 +220,17 @@ class BiasSeries:
     values: tuple[np.ndarray, np.ndarray]  # each (N, 3), ordered as BIAS_KINDS
 
 
-def read_bias(options: ReportOptions, topic: str, fields: tuple[str, str],
-              samples: ImuSamples) -> BiasSeries | None:
-    """Read bias vectors on the IMU time axis and window; None if there are none."""
+def read_biases(options: ReportOptions, topics: dict[str, tuple[str, str]],
+                samples: ImuSamples) -> dict[str, BiasSeries]:
+    """Read bias vectors on the IMU time axis and window, in one pass over the bag.
+
+    topics maps each topic to its accelerometer and gyroscope fields. Topics without messages are left out.
+    """
     # Same time origin as the IMU plots: the earliest IMU header stamp.
     origin_ns = samples.timestamps_ns[0] - round(samples.elapsed_s[0] * SEC2NANOSEC)
-    rows = []
+    rows = {topic: [] for topic in topics}
     with AnyReader([options.bag]) as reader:
-        connections = [c for c in reader.connections if c.topic == topic]
+        connections = [c for c in reader.connections if c.topic in topics]
         if connections:
             for connection, _, raw_data in reader.messages(connections=connections):
                 message = reader.deserialize(raw_data, connection.msgtype)
@@ -228,75 +240,97 @@ def read_bias(options: ReportOptions, topic: str, fields: tuple[str, str],
                         options.duration_s is not None
                         and elapsed_s > options.start_time_s + options.duration_s):
                     continue
-                rows.append([elapsed_s] + [getattr(getattr(message, name), axis)
-                                           for name in fields for axis in AXES])
-    if not rows:
-        warnings.warn(f"no bias messages on {topic!r} in the selected window", stacklevel=2)
+                rows[connection.topic].append([elapsed_s] + [getattr(getattr(message, name), axis)
+                                                             for name in topics[connection.topic] for axis in AXES])
+    series = {}
+    for topic, topic_rows in rows.items():
+        if not topic_rows:
+            warnings.warn(f"no bias messages on {topic!r} in the selected window", stacklevel=2)
+            continue
+        data = np.asarray(topic_rows, dtype=np.float64)
+        data = data[np.argsort(data[:, 0], kind="stable")]
+        series[topic] = BiasSeries(data[:, 0], (data[:, 1:4], data[:, 4:7]))
+    return series
+
+
+def add_biases(first: BiasSeries | None, second: BiasSeries | None) -> BiasSeries | None:
+    """Sum of two series at the header stamps they share; None if either is missing."""
+    if first is None or second is None:
         return None
-    data = np.asarray(rows, dtype=np.float64)
-    data = data[np.argsort(data[:, 0], kind="stable")]
-    return BiasSeries(data[:, 0], (data[:, 1:4], data[:, 4:7]))
+    elapsed_s, i, j = np.intersect1d(first.elapsed_s, second.elapsed_s, return_indices=True)
+    if not elapsed_s.size:
+        return None
+    return BiasSeries(elapsed_s, tuple(a[i] + b[j] for a, b in zip(first.values, second.values)))
 
 
 class ImuReport:
     def __init__(self, options: ReportOptions):
         self.options = options
 
-    def build_sections(self, samples: ImuSamples, estimate: BiasSeries | None = None,
-                       long_term: BiasSeries | None = None) -> list[style.Section]:
+    def build_sections(self, samples: ImuSamples, biases: dict[str, BiasSeries]) -> list[style.Section]:
         sections = [self._timing_section(samples), self._measurement_section(samples)]
-        if estimate is not None:
-            sections.append(self._bias_section(estimate, long_term))
+        if self.options.bias_topic in biases:
+            sections.append(self._bias_section(biases))
         return sections
 
     def _measurement_section(self, samples: ImuSamples) -> style.Section:
         t = np.asarray(samples.elapsed_s)
-        kinds = ((samples.linear_acceleration, "Acceleration", "m/s²", 1.0),
-                 (samples.angular_velocity, "Angular velocity", "deg/s", RAD2DEG))
-        fig = style.panels(3, 2, [f"{name} {axis.upper()}" for axis in AXES for _, name, _, _ in kinds])
+        kinds = ((samples.linear_acceleration, "Acceleration", "acc", "m/s²", 1.0),
+                 (samples.angular_velocity, "Angular rate", "gyro", "deg/s", RAD2DEG))
+        fig = style.panels(3, 2, [f"{name} {axis.upper()}" for axis in AXES for _, name, *_ in kinds])
         for row, axis in enumerate(AXES, start=1):
-            for col, (vectors, name, unit, scale) in enumerate(kinds, start=1):
+            for col, (vectors, _, label, unit, scale) in enumerate(kinds, start=1):
                 style.add_points(fig, t, np.asarray(vectors[axis]) * scale, "measured", row, col, style.BLUE,
                                  size=3, legend=False)
-                fig.update_yaxes(title_text=f"{name.lower()} {axis.upper()} [{unit}]", row=row, col=col)
+                fig.update_yaxes(title_text=f"{label} {axis} [{unit}]", row=row, col=col)
         return style.Section(
-            "What the IMU measured",
-            "Acceleration and rotation speed on each IMU axis.",
-            [style.Plot("Acceleration and angular velocity",
+            "IMU Measurements",
+            "Acceleration and angular rate on each IMU axis.",
+            [style.Plot("Acceleration and angular rate",
                         "Every point is one message, so the thickness of the band is vibration and noise. At rest and "
                         "level, acceleration Z sits near 9.8 m/s² (gravity) and everything else near zero.", fig)],
-            details=style.used_topics((self.options.topic, "sensor_msgs/Imu")))
+            topics=style.used_topics((self.options.topic, "sensor_msgs/Imu")))
 
-    def _bias_section(self, estimate: BiasSeries, long_term: BiasSeries | None) -> style.Section:
-        titles = []
-        for index, axis in enumerate(AXES):
-            for kind, (name, unit, scale, _, _) in enumerate(BIAS_KINDS):
-                title = f"{name} bias {axis.upper()}"
-                if long_term is not None:
-                    title += f"   (injected {long_term.values[kind][:, index].mean() * scale:+.3g} {unit})"
-                titles.append(title)
+    def _bias_section(self, biases: dict[str, BiasSeries]) -> style.Section:
+        options = self.options
+        long_term = biases.get(options.long_term_bias_topic)
+        # Drawn in this order, so the noisy total error stays behind the biases.
+        curves = [(series, name, color, size) for series, name, color, size in (
+            (biases.get(options.error_topic), "all injected errors (total)", style.PALE, 2),
+            (add_biases(long_term, biases.get(options.short_term_bias_topic)),
+             "injected long + short-term bias", style.ORANGE, 2),
+            (long_term, "injected long-term bias", style.INK, 2),
+            (biases[options.bias_topic], "MIMOSA estimate", style.BLUE, 4),
+        ) if series is not None]
+
+        titles = [f"{name} bias {axis.upper()}" for axis in AXES for name, *_ in BIAS_KINDS]
         fig = style.panels(3, 2, titles)
-        for row in range(1, 4):
+        for row, axis in enumerate(AXES, start=1):
             for col, (_, unit, scale, _, _) in enumerate(BIAS_KINDS, start=1):
-                style.add_points(fig, estimate.elapsed_s, estimate.values[col - 1][:, row - 1] * scale,
-                               "MIMOSA estimate", row, col, style.BLUE)
-                if long_term is not None:
-                    style.add_points(fig, long_term.elapsed_s, long_term.values[col - 1][:, row - 1] * scale,
-                                   "injected long-term bias (truth)", row, col, style.INK, size=2)
-                fig.update_yaxes(title_text=f"{'accel' if col == 1 else 'gyro'} bias {AXES[row - 1].upper()} [{unit}]", row=row, col=col)
-        caption = ("The closer the blue points get to the black ones, the better MIMOSA learned the bias."
-                   if long_term is not None else
-                   "The injected bias was not recorded in this bag, so only the estimate is shown. "
+                for series, name, color, size in curves:
+                    style.add_points(fig, series.elapsed_s, series.values[col - 1][:, row - 1] * scale,
+                                     name, row, col, color, size=size)
+                fig.update_yaxes(title_text=f"{'acc' if col == 1 else 'gyro'} bias {axis} [{unit}]", row=row, col=col)
+        caption = ("The closer the blue points are to the injected bias, the better the estimate. "
+                   "Click a legend entry to hide or show that curve."
+                   if len(curves) > 1 else
+                   "The injected errors were not recorded in this bag, so only the estimate is shown. "
                    "A good estimate settles to a steady value.")
-        topics = [(self.options.bias_topic, "MIMOSA estimate")]
-        if long_term is not None:
-            topics.append((self.options.long_term_bias_topic, "injected long-term bias"))
+        topics = [(topic, role) for topic, role in (
+            (options.bias_topic, "MIMOSA estimate"),
+            (options.long_term_bias_topic, "injected long-term bias"),
+            (options.short_term_bias_topic, "injected short-term bias"),
+            (options.error_topic, "all injected errors"),
+        ) if topic in biases]
+        details = ("<p>Long + short-term bias is the sum of the two injected bias topics at equal header stamps. "
+                   "All injected errors is the measured value minus the error-free value for each message: biases, "
+                   "misalignment, white noise, gyroscope g-sensitivity and any other enabled effect.</p>" if len(curves) > 1 else "")
         return style.Section(
-            "Did MIMOSA find the IMU bias?",
-            "A bias is a constant offset the sensor adds to every reading. MIMOSA has to estimate it and remove it.",
-            [style.Plot("Estimated bias", caption + " Each panel has its own scale.", fig)],
-            details=style.used_topics(*topics) + "<p>Only the long-term bias is drawn as truth. The estimate also "
-                    "absorbs the other slowly changing IMU errors, so a small offset is expected.</p>")
+            "IMU Bias Estimation",
+            "A bias is a slowly changing offset the sensor adds to every reading. MIMOSA has to estimate it and "
+            "remove it.",
+            [style.Plot("Estimated bias and injected errors", caption + " Each panel has its own scale.", fig)],
+            topics=style.used_topics(*topics), details=details)
 
     def _timing_section(self, samples: ImuSamples) -> style.Section:
         import plotly.graph_objects as go
@@ -308,12 +342,12 @@ class ImuReport:
         valid = np.isfinite(rates_hz)
 
         fig = style.panels(2, 2, ["Time between messages Δt", "Message rate 1/Δt",
-                                  "Change of Δt from one message to the next", "Change of that change"])
+                                  "Δt[i] − Δt[i−1]", "Δt[i] − 2Δt[i−1] + Δt[i−2]"])
         rate = float(np.median(rates_hz[valid])) if valid.any() else 1.0
         tolerance_ms = max(0.1 * median_ms, 1e-3)
         for row, col, offset, values, name, unit, half_span in (
             (1, 1, 1, intervals_ms, "Δt", "ms", tolerance_ms), (1, 2, 1, rates_hz, "rate", "Hz", 0.1 * rate),
-            (2, 1, 2, first_diff_ms, "change of Δt", "ms", tolerance_ms), (2, 2, 3, second_diff_ms, "2nd change of Δt", "ms", tolerance_ms),
+            (2, 1, 2, first_diff_ms, "Δt[i] − Δt[i−1]", "ms", tolerance_ms), (2, 2, 3, second_diff_ms, "Δt[i] − 2Δt[i−1] + Δt[i−2]", "ms", tolerance_ms),
         ):
             style.timing_panel(fig, row, col, t[offset:], values, name, unit, half_span, late[offset - 1:])
 
@@ -330,35 +364,40 @@ class ImuReport:
                                range=[-0.5, np.log10(max(valid.sum(), 1)) + 0.3])
         histogram.update_layout(bargap=0.08, margin={"t": 44}, height=340)
         return style.Section(
-            "Did the messages arrive on time?",
+            "Message Timing Analysis",
             "Timing from the message header stamps only.",
             [style.Plot("Timing of every message",
-                        "Healthy timing is a flat blue row in every panel. Red points are late messages: at least one "
-                        "message before them is probably missing.", fig),
+                        "Healthy timing is a flat blue row in every panel. Red points are late messages.", fig),
              style.Plot("Rate distribution",
                         "Healthy timing is a single bar. The log scale keeps even one slow message visible.", histogram)],
             chips=style.timing_chips(intervals_ms / 1e3, "messages"),
-            details=style.used_topics((self.options.topic, "header stamps")) +
-            f"<p>A message is late when Δt is more than {style.LATE_FACTOR:g} times the median Δt. The lower panels show "
+            topics=style.used_topics((self.options.topic, "header stamps")),
+            details=f"<p>A message is late when Δt is more than {style.LATE_FACTOR:g} times the median Δt. The lower panels show "
             "Δt[i] − Δt[i−1] and Δt[i] − 2Δt[i−1] + Δt[i−2]. Messages with a repeated or backward stamp have no rate "
             "and are left out of the rate plots.</p>")
 
     def run(self) -> Path:
         samples = ImuBagReader(self.options).read()
         print("Building plots ...", flush=True)
-        estimate = read_bias(self.options, self.options.bias_topic,
-                             tuple(kind[3] for kind in BIAS_KINDS), samples)
-        long_term = None if estimate is None else read_bias(
-            self.options, self.options.long_term_bias_topic,
-            tuple(kind[4] for kind in BIAS_KINDS), samples)
-        sections = self.build_sections(samples, estimate, long_term)
+        estimate_fields = tuple(kind[3] for kind in BIAS_KINDS)
+        injected_fields = tuple(kind[4] for kind in BIAS_KINDS)
+        biases = read_biases(self.options, {
+            self.options.bias_topic: estimate_fields,
+            self.options.long_term_bias_topic: injected_fields,
+            self.options.short_term_bias_topic: injected_fields,
+            self.options.error_topic: injected_fields,
+        }, samples)
+        sections = self.build_sections(samples, biases)
         output = self.options.output_path
         print(f"Writing HTML to {output.resolve()} ...", flush=True)
         duration_s = samples.elapsed_s[-1] - samples.elapsed_s[0]
-        missing = [] if estimate is not None else [f"{self.options.bias_topic} (MIMOSA bias estimate)"]
-        style.write_page(output, "IMU report",
-                         f"{self.options.bag.resolve().name} · {self.options.topic} · {duration_s:.1f} s",
-                         sections, missing=missing)
+        missing = ([] if self.options.bias_topic in biases else
+                   [f"{self.options.bias_topic} (MIMOSA bias estimate)"])
+        info = [("Recording name", self.options.bag.resolve().name),
+                ("Topic name", self.options.topic),
+                ("Length", f"{duration_s:.1f} s"),
+                ("Number of messages", f"{len(samples.timestamps_ns):,}")]
+        style.write_page(output, "IMU Report", "", sections, missing=missing, info=info)
         print(f"Read {len(samples.timestamps_ns):,} messages from {self.options.topic} "
               f"({samples.elapsed_s[0]:.3f}–{samples.elapsed_s[-1]:.3f} s)")
         print(f"Saved interactive report to {output.resolve()}")

@@ -30,7 +30,7 @@ imu:
     integration_sigma: 0.0001
     use_2nd_order_coriolis: false
     use_estimated_gravity: false
-    gravity: [0.0, 0.0, -9.81000062] # [m/s^2] Gravity vector in the navigation frame
+    gravity: [0.0, 0.0, -9.81000062] # [m/s^2] Gravity in the navigation frame: magnitude, and first guess of the direction
     gravity_aligned_initialization: true
 
 graph:

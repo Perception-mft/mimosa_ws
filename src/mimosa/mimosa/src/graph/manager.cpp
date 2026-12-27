@@ -904,38 +904,55 @@ void Manager::initializeGraph(
 
 void Manager::publishStateEstimate(const gtsam::NavState & nav_state, const double ts)
 {
+  // The transform tree always goes navigation -> map -> body, see publishResults().
   broadcastTransform(
     tf2_broadcaster_, nav_state.pose(), config_.map_frame, config_.body_frame, ts);
 
+  gtsam::Rot3 R_O_W;  // output frame O: the map, or the navigation frame
+  std::string output_frame = config_.map_frame;
+  const auto & preintegration = imu_manager_->config().preintegration;
+  if (preintegration.use_estimated_gravity) {
+    R_O_W = levellingRotation(state_.gravity(), preintegration.gravity);
+    output_frame = config_.navigation_frame;
+  }
+  const gtsam::Pose3 output_pose = gtsam::Pose3(R_O_W, V3D::Zero()) * nav_state.pose();
+
   static nav_msgs::msg::Path path;
-  path.header.frame_id = config_.map_frame;
-  publishPath(pub_path_, path, nav_state.pose(), ts);
+  path.header.frame_id = output_frame;
+  publishPath(pub_path_, path, output_pose, ts);
 
   // Write the exact published output to the trajectory logger.
-  const gtsam::Quaternion q = nav_state.pose().rotation().toQuaternion();
+  const gtsam::Quaternion q = output_pose.rotation().toQuaternion();
   trajectory_logger_->info(
-    "{} {} {} {} {} {} {} {}", ts, nav_state.pose().translation().x(),
-    nav_state.pose().translation().y(), nav_state.pose().translation().z(), q.x(), q.y(), q.z(),
+    "{} {} {} {} {} {} {} {}", ts, output_pose.translation().x(),
+    output_pose.translation().y(), output_pose.translation().z(), q.x(), q.y(), q.z(),
     q.w());
 
   static nav_msgs::msg::Odometry odometry;
   if (pub_odometry_->get_subscription_count()) {
-    odometry.header.frame_id = config_.map_frame;
+    odometry.header.frame_id = output_frame;
     odometry.child_frame_id = config_.body_frame;
     odometry.header.stamp = toStamp(ts);
-    convert(nav_state.pose(), odometry.pose.pose);
+    convert(output_pose, odometry.pose.pose);
     // IMU-rate predictions carry the covariance of the graph state they are propagated from.
     std::copy(pose_covariance_.begin(), pose_covariance_.end(), odometry.pose.covariance.begin());
-    convert(nav_state.velocity(), odometry.twist.twist.linear);
+    if (preintegration.use_estimated_gravity) {
+      gtsam::Matrix6 to_output = gtsam::Matrix6::Zero();
+      to_output.block<3, 3>(0, 0) = R_O_W.matrix();
+      to_output.block<3, 3>(3, 3) = R_O_W.matrix();
+      Eigen::Map<Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> covariance(odometry.pose.covariance.data());
+      covariance = (to_output * covariance * to_output.transpose()).eval();
+    }
+    convert(V3D(R_O_W * nav_state.velocity()), odometry.twist.twist.linear);
     pub_odometry_->publish(odometry);
   }
 
   static geometry_msgs::msg::TransformStamped ts_frame_child;
   if (pub_transform_stamped_->get_subscription_count()) {
-    ts_frame_child.header.frame_id = config_.map_frame;
+    ts_frame_child.header.frame_id = output_frame;
     ts_frame_child.child_frame_id = config_.body_frame;
     ts_frame_child.header.stamp = toStamp(ts);
-    convert(nav_state.pose(), ts_frame_child.transform);
+    convert(output_pose, ts_frame_child.transform);
     pub_transform_stamped_->publish(ts_frame_child);
   }
 }
@@ -945,16 +962,8 @@ void Manager::publishResults()
   publishStateEstimate(state_.navState(), state_.ts());
 
   // Broadcast the nav to map transform
-  const V3D configured_gravity = imu_manager_->config().preintegration.gravity;
-  gtsam::Pose3 T_N_W;
-  if (configured_gravity.squaredNorm() > 0.0) {
-    const V3D n_g_direction = configured_gravity.normalized();
-    const V3D w_g_direction = state_.gravity().unitVector();
-    // n_g = T_N_W * w_g
-    T_N_W = gtsam::Pose3(
-      gtsam::Rot3(Eigen::Quaterniond().setFromTwoVectors(w_g_direction, n_g_direction)),
-      V3D::Zero());
-  }
+  const gtsam::Pose3 T_N_W(
+    levellingRotation(state_.gravity(), imu_manager_->config().preintegration.gravity), V3D::Zero());
   broadcastTransform(
     tf2_static_broadcaster_, T_N_W, config_.navigation_frame, config_.map_frame, 0.0);
 

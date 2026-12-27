@@ -16,6 +16,7 @@ import numpy as np
 BLUE, ORANGE, AQUA, VIOLET, MAGENTA = "#257de0", "#f47230", "#00b894", "#6a4ce2", "#ee7fac"
 LATE = "#dc3c3d"
 INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
+PALE = "#b9bec6"  # noisy context drawn behind the other series
 FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
 LATE_FACTOR = 1.5  # a message is late when its interval exceeds this many median intervals
 PANEL_HEIGHT = 190
@@ -46,6 +47,7 @@ class Section:
     plots: list[Plot] = field(default_factory=list)
     chips: list[Chip] = field(default_factory=list)
     details: str = ""  # HTML, folded away
+    topics: str = ""  # HTML from used_topics(), shown first in the section
 
 
 def panels(rows: int, cols: int, titles: list[str], *, x_title: str = TIME_LABEL, share_x: bool = True,
@@ -158,6 +160,9 @@ section p{margin:4px 0 0;max-width:88ch;color:#666}
 .chips i{font-style:normal}
 .good{color:#006c10}.bad{color:#b3261e}
 details{margin-top:18px;font-size:14px} summary{cursor:pointer;color:#1b64be}
+.info{border-collapse:collapse;margin:14px 0 0;background:#fff;border:1px solid #e7e7e7}
+.info th,.info td{text-align:left;padding:7px 16px;border-bottom:1px solid #e7e7e7;overflow-wrap:anywhere}
+.info th{font-weight:600;color:#666;white-space:nowrap}
 .missing{border-left:3px solid #f2a600;padding:2px 0 2px 12px;margin:18px 0 0;color:#191919}
 code{font-size:.92em;overflow-wrap:anywhere}
 @media(max-width:700px){section{padding:16px 12px}header,main{padding-left:12px;padding-right:12px}}
@@ -214,14 +219,15 @@ def _chip_html(chip: Chip) -> str:
 
 
 def write_page(path: Path, title: str, subtitle: str, sections: list[Section], *, missing: list[str] = (),
-               embed_plotly: bool = True) -> None:
+               info: list[tuple[str, str]] = (), embed_plotly: bool = True) -> None:
+    """Write the page; info is a table of general information (label, value) shown under the title."""
     from plotly.offline import get_plotlyjs, get_plotlyjs_version
 
     plotly_js = (f"<script>{get_plotlyjs()}</script>" if embed_plotly else
                  f'<script src="https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js"></script>')
     body = []
     for i, section in enumerate(sections):
-        parts = [f'<section id="s{i}"><h2>{escape(section.title)}</h2><p>{section.summary}</p>']
+        parts = [f'<section id="s{i}"><h2>{escape(section.title)}</h2>{section.topics}<p>{section.summary}</p>']
         if section.chips:
             parts.append(f'<ul class="chips">{"".join(map(_chip_html, section.chips))}</ul>')
         for plot in section.plots:
@@ -232,11 +238,14 @@ def write_page(path: Path, title: str, subtitle: str, sections: list[Section], *
         body.append("".join(parts) + "</section>")
     nav = "".join(f'<a href="#s{i}">{escape(s.title)}</a>' for i, s in enumerate(sections))
     notes = "".join(f'<p class="missing">Not in this bag: {escape(m)}</p>' for m in missing)
+    subtitle_html = f"<p>{escape(subtitle)}</p>" if subtitle else ""
+    table = "".join(f'<tr><th scope="row">{escape(label)}</th><td>{escape(value)}</td></tr>' for label, value in info)
+    info_html = f'<table class="info">{table}</table>' if info else ""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
         '<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">'
         '<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>{escape(title)}</title><style>{CSS}</style></head><body>"
-        f"<header><h1>{escape(title)}</h1><p>{escape(subtitle)}</p></header>"
+        f"<header><h1>{escape(title)}</h1>{subtitle_html}{info_html}</header>"
         f"<nav><div>{nav}</div></nav><main>{notes}{''.join(body)}</main>"
         f"{plotly_js}<script>{DRAW_SCRIPT}</script></body></html>", encoding="utf-8")

@@ -49,4 +49,14 @@ public:
   }
 };
 
+/// Rotation from the map to the navigation frame, in which the estimated gravity points along the configured one.
+/// The map keeps the tilt of its first levelling, while the gravity estimate is refined on the way.
+inline gtsam::Rot3 levellingRotation(
+  const gtsam::Unit3 & map_gravity, const gtsam::Vector3 & configured_gravity)
+{
+  if (configured_gravity.squaredNorm() <= 0.0) return gtsam::Rot3();
+  return gtsam::Rot3(
+    Eigen::Quaterniond().setFromTwoVectors(map_gravity.unitVector(), configured_gravity.normalized()));
+}
+
 }  // namespace mimosa

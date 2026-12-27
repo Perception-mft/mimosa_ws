@@ -52,6 +52,8 @@ struct PreintegrationConfig
   float gyro_bias_random_walk = 1.6587925152480572e-06;
   float integration_sigma = 1.0e-4;
   bool use_2nd_order_coriolis = false;
+  // Publish the odometry and states in the navigation frame, levelled with the estimated gravity direction.
+  // The direction is always estimated; false publishes in the map frame, with the tilt of its first levelling.
   bool use_estimated_gravity = false;
   V3D gravity = V3D(0.0, 0.0, -9.81);  // m/s^2; zero disables gravity
   bool gravity_aligned_initialization = true;
@@ -64,6 +66,7 @@ struct ManagerConfig
   std::string logs_directory = "/tmp/";
   std::string log_level = "info";
   std::string map_frame = "mimosa_map";
+  std::string navigation_frame = "mimosa_navigation";
   std::string body_frame = "mimosa_body";
   float ts_offset = 0.0;                   // s
   bool reliable_qos = false;

@@ -3,11 +3,11 @@
 
 Reads the lidar PointCloud2 topic (rate section only), ``/debug/lidar/state``
 (FactorGraphState) and writes one self-contained, interactive Plotly HTML
-report (plots and a few key numbers, no tables): point cloud rate / timing, the
-error against ground truth (``/awsim/gt/odometry``) and, when available, the
-lidar pose correction (``/mimosa_node/lidar/geometric/pose_correction``) and what
-it adds to the IMU prediction (``/mimosa_node/lidar/manager/imu_prediction``),
-both only published by -DMIMOSA_VERBOSE=ON builds.
+report (plots and a few key numbers, no tables): point cloud rate / timing and,
+when available, the lidar pose correction
+(``/mimosa_node/lidar/geometric/pose_correction``) and what it adds to the IMU
+prediction (``/mimosa_node/lidar/manager/imu_prediction``), compared with ground
+truth (``/awsim/gt/odometry``). The two MIMOSA topics are only published by -DMIMOSA_VERBOSE=ON builds.
 
 Run with ROS 2 and the workspace sourced, using the venv that has plotly:
 
@@ -25,7 +25,7 @@ import numpy as np
 import report_style as style
 from report_style import Chip, Plot, Section
 
-CLOUD_TOPIC = "/sensing/lidar/Front/pointcloud_raw"
+CLOUD_TOPIC = "/awsim/sensing/lidar/front/pointcloud_raw"
 STATE_TOPIC = "/debug/lidar/state"
 GT_TOPIC = "/awsim/gt/odometry"
 CORRECTION_TOPIC = "/mimosa_node/lidar/geometric/pose_correction"
@@ -177,28 +177,15 @@ def wrap_deg(a: np.ndarray) -> np.ndarray:
     return (a + 180.0) % 360.0 - 180.0
 
 
-def umeyama(src: np.ndarray, dst: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """Rigid (rotation + translation) alignment of src onto dst."""
-    mu_s, mu_d = src.mean(0), dst.mean(0)
-    u, _, vt = np.linalg.svd((dst - mu_d).T @ (src - mu_s))
-    s = np.eye(3)
-    if np.linalg.det(u @ vt) < 0:
-        s[2, 2] = -1
-    r = u @ s @ vt
-    return r, mu_d - r @ mu_s
-
-
 # --------------------------------------------------------------------------- sections
 def build_sections(cloud_t, state, gt, correction, imu_delta, topics) -> list[Section]:
-    """The input timing first, then accuracy and what drives it."""
+    """The input timing first, then the lidar correction and what it adds to the IMU prediction."""
     has_state = state is not None and state["t"].size > 1
     has_gt = gt is not None and gt["t"].size > 3
     has_correction = correction is not None and correction["t"].size > 0
     sections = []
     if cloud_t.size:
         sections.append(_rate_section(cloud_t, topics))
-    if has_state and has_gt and state["t"].size > 3:
-        sections.append(_gt_section(state, gt, topics))
     if has_correction:
         sections.append(_correction_section(correction, topics))
     if has_state and has_correction and imu_delta is not None and imu_delta["t"].size:
@@ -211,12 +198,12 @@ def _pair_titles(left: str, right: str, right_names=RPY) -> list[str]:
 
 
 def _rate_section(t: np.ndarray, topics) -> Section:
-    """Time between scans, rate = 1/dt and its first and second time derivatives."""
+    """Time between scans, rate = 1/dt, and the first and second differences of dt."""
     chips = style.timing_chips(np.diff(t), "scans")
     section = Section(
-        "Did the scans arrive on time?", "Timing of the raw point clouds, from the message header stamps.", chips=chips,
-        details=style.used_topics((topics["cloud"], "PointCloud2, header stamps only")) +
-        f"<p>A scan is late when dt is more than {style.LATE_FACTOR:g} times the median dt. Scans with a repeated or "
+        "Scan Timing Analysis", "Timing of the raw point clouds, from the message header stamps.", chips=chips,
+        topics=style.used_topics((topics["cloud"], "PointCloud2, header stamps only")),
+        details=f"<p>A scan is late when Δt is more than {style.LATE_FACTOR:g} times the median Δt. Scans with a repeated or "
         "backward stamp are left out of the plots.</p>")
     dt = np.diff(t)
     keep = dt > 0
@@ -224,22 +211,22 @@ def _rate_section(t: np.ndarray, topics) -> Section:
     if dt.size < 4:
         return section
     rate = 1.0 / dt
-    d1 = np.diff(rate) / np.diff(tm)  # Hz/s
-    d2 = np.diff(d1) / np.diff(tm[1:])  # Hz/s^2
+    dt_ms = dt * 1e3
+    d1 = np.diff(dt_ms)
+    d2 = np.diff(d1)
     late = dt > style.LATE_FACTOR * np.median(dt)
     typical = float(np.median(rate))
-    fig = style.panels(2, 2, ["Time between scans dt", "Scan rate 1/dt", "How fast the rate changes",
-                              "How fast that change changes"])
+    fig = style.panels(2, 2, ["Time between scans Δt", "Scan rate 1/Δt",
+                              "Δt[i] − Δt[i−1]", "Δt[i] − 2Δt[i−1] + Δt[i−2]"])
     # Axes always span at least a 10 % rate change, so a steady rate looks flat
     for i, (v, name, unit, half_span) in enumerate((
-            (dt * 1e3, "dt", "ms", 100 / typical), (rate, "rate", "Hz", 0.1 * typical),
-            (d1, "d(rate)/dt", "Hz/s", 0.1 * typical**2), (d2, "d²(rate)/dt²", "Hz/s²", 0.1 * typical**3))):
-        skip = max(i - 1, 0)  # each derivative starts one sample later
+            (dt_ms, "Δt", "ms", 100 / typical), (rate, "rate", "Hz", 0.1 * typical),
+            (d1, "Δt[i] − Δt[i−1]", "ms", 100 / typical), (d2, "Δt[i] − 2Δt[i−1] + Δt[i−2]", "ms", 100 / typical))):
+        skip = max(i - 1, 0)  # each difference starts one sample later
         style.timing_panel(fig, i // 2 + 1, i % 2 + 1, tm[skip:] - t[0], v, name, unit, half_span,
                            late[skip:], "scan")
     section.plots.append(Plot(
-        "Timing of every scan", "Healthy timing is a flat blue row in every panel. Red points are late scans: a dropped "
-        "scan, or a stalled driver or playback.", fig))
+        "Timing of every scan", "Healthy timing is a flat blue row in every panel. Red points are late scans.", fig))
     return section
 
 
@@ -259,14 +246,14 @@ def _relative_pose(pos: np.ndarray, quat: np.ndarray) -> tuple[np.ndarray, np.nd
 def _correction_section(corr, topics) -> Section:
     """Pose correction requested by the scan-to-map residuals alone, with its standard deviations."""
     t = corr["t"] - corr["t"][0]
-    fig = style.panels(3, 2, _pair_titles("Shift along", "Turn about", AXES))
+    fig = style.panels(3, 2, _pair_titles("Translation correction", "Rotation correction", AXES))
     for a in range(3):
-        for col, (v, label) in enumerate(((corr["trans"], "shift {} [m]"), (corr["rot"], "turn {} [deg]")), 1):
+        for col, (v, label) in enumerate(((corr["trans"], "translation {} [m]"), (corr["rot"], "rotation {} [deg]")), 1):
             style.zero_line(fig, a + 1, col)
             style.add_points(fig, t, v[:, a], "lidar correction", a + 1, col, style.VIOLET, legend=False)
             fig.update_yaxes(title_text=label.format(AXES[a]), row=a + 1, col=col)
-    std = style.panels(1, 2, ["Shift uncertainty (1σ)", "Turn uncertainty (1σ)"], panel_height=260)
-    for col, (v, label) in enumerate(((corr["trans_std"], "shift 1σ [m]"), (corr["rot_std"], "turn 1σ [deg]")), 1):
+    std = style.panels(1, 2, ["Translation uncertainty (1σ)", "Rotation uncertainty (1σ)"], panel_height=260)
+    for col, (v, label) in enumerate(((corr["trans_std"], "translation 1σ [m]"), (corr["rot_std"], "rotation 1σ [deg]")), 1):
         for a, color in enumerate((style.BLUE, style.ORANGE, style.AQUA)):
             style.add_points(std, t, v[:, a], AXES[a], 1, col, color)
         std.update_yaxes(title_text=label, rangemode="tozero", row=1, col=col)
@@ -276,19 +263,19 @@ def _correction_section(corr, topics) -> Section:
     size = np.linalg.norm(corr["trans"], axis=1)
     size = size[np.isfinite(size)]
     if size.size:
-        chips += [Chip("typical shift", f"{np.median(size):.3f} m"), Chip("largest shift", f"{size.max():.3f} m")]
+        chips += [Chip("typical translation", f"{np.median(size):.3f} m"), Chip("largest translation", f"{size.max():.3f} m")]
     return Section(
-        "How much does the lidar correct the IMU prediction?",
+        "Lidar Pose Correction",
         "MIMOSA predicts each pose with the IMU, then compares the scan with its map. This is the change the scan asks for.",
         [Plot("Requested correction",
               "Near zero means the prediction already fits the map. A curve that stays on one side of zero means a constant "
               "error in that direction. A spike means the scan and the map disagree there.", fig),
-         Plot("How sure the lidar is",
+         Plot("Correction uncertainty",
               "Lower is better. If one axis rises well above the others, the surroundings do not constrain it, so do not "
               "trust the correction on that axis.", std)],
         chips=chips,
-        details=style.used_topics((topics["correction"], "LidarPoseCorrection")) +
-        "<p>One Gauss-Newton step of the scan-to-map residuals alone, "
+        topics=style.used_topics((topics["correction"], "LidarPoseCorrection")),
+        details="<p>One Gauss-Newton step of the scan-to-map residuals alone, "
         "<code>&delta; = &minus;H<sup>-1</sup>J<sup>T</sup>e</code>, applied as <code>T&middot;Exp(&delta;)</code> in the "
         "body frame. It is not the correction after the smoother, which also weighs the IMU, and it is not the lidar "
         "mounting error. The uncertainty is the diagonal of <code>H<sup>-1</sup></code>; it includes the point noise only, "
@@ -325,13 +312,13 @@ def _match_stamps(t_query: np.ndarray, t: np.ndarray, tol: float = 1e-4) -> np.n
 def _imu_lidar_sum_section(state, corr, imu, gt, topics) -> Section:
     """Per-scan sum of IMU preintegration and lidar correction, and its accumulation against ground truth."""
     section = Section(
-        "What does the lidar add to each IMU prediction?",
+        "IMU Prediction and Lidar Correction",
         "At every scan MIMOSA predicts the motion since the previous scan with the IMU, and the lidar corrects it.",
-        details=style.used_topics(
+        topics=style.used_topics(
             (topics["imu_delta"], "ImuDelta"), (topics["correction"], "LidarPoseCorrection"),
             (topics["state"], "FactorGraphState, start velocity, orientation and gravity of each step"),
-            *([(topics["gt"], "nav_msgs/Odometry, ground truth")] if gt is not None else [])) +
-        "<p><b>IMU prediction</b> is the preintegrated IMU data, completed with the velocity, orientation and gravity of "
+            *([(topics["gt"], "nav_msgs/Odometry, ground truth")] if gt is not None else [])),
+        details="<p><b>IMU prediction</b> is the preintegrated IMU data, completed with the velocity, orientation and gravity of "
         "the previous <code>FactorGraphState</code>. It restarts from MIMOSA's state at every scan, so it does not show "
         "IMU drift. With the <b>lidar correction</b>, the full requested <code>&delta;</code> is applied after it. "
         "Motion is in the body frame of the previous scan.</p>")
@@ -363,7 +350,7 @@ def _imu_lidar_sum_section(state, corr, imu, gt, topics) -> Section:
         dr[~ok], dp[~ok] = state_dr[~ok], state_dp[~ok]
 
     t = ts - ts[0]
-    step = style.panels(3, 2, _pair_titles("Moved along", "Change of"))
+    step = style.panels(3, 2, _pair_titles("Translation", "Rotation"))
     for a in range(3):
         for col, (v_imu, v_sum) in enumerate(((imu_dp, sum_dp),
                                               (matrix_to_rpy_deg(imu_dr), matrix_to_rpy_deg(sum_dr))), 1):
@@ -371,7 +358,7 @@ def _imu_lidar_sum_section(state, corr, imu, gt, topics) -> Section:
                                    (v_imu, "IMU", style.MAGENTA)):
                 style.add_points(step, t[1:], np.where(ok, v[:, a], np.nan), name, a + 1, col, color,
                                  size=5 if v is v_sum else 3)
-            step.update_yaxes(title_text=f"moved {AXES[a]} [m]" if col == 1 else f"change of {RPY[a]} [deg]",
+            step.update_yaxes(title_text=f"Δ{AXES[a]} [m]" if col == 1 else f"Δ{RPY[a]} [deg]",
                               row=a + 1, col=col)
     section.plots.append(Plot(
         "Motion per scan", "Where the two colors lie on top of each other, the lidar agreed with the IMU. Where they "
@@ -413,14 +400,6 @@ def _imu_lidar_sum_section(state, corr, imu, gt, topics) -> Section:
                 rows.append((name, color, truth + err, err))
             section.plots.append(Plot(title.format(what), caption, _truth_figure(tq - ts[0], truth, rows, what, names, unit)))
 
-    # The steps of "Motion per scan" chained one after the other, never restarted from MIMOSA's pose
-    add_plots("{}: sum of the motion per scan",
-              "All the steps of the graph above added up from the first scan, each one turned into the start frame first. "
-              "Left: the sum next to the truth. Right: the error. Each step adds the full lidar correction, while MIMOSA "
-              "applies only part of it and the next scan asks for the rest again. So IMU + lidar counts corrections more than "
-              "once and can drift further than IMU.",
-              [("IMU + lidar", style.AQUA, *_accumulate(sum_dr[lo:hi], sum_dp[lo:hi])),
-               ("IMU", style.MAGENTA, *_accumulate(imu_dr[lo:hi], imu_dp[lo:hi]))])
     add_plots("{} since the start, restarted from X(t-1) at every scan",
               "Left: the result next to the truth. Right: the error, where closer to zero is better. "
               "X(t-1) is MIMOSA's state at the previous scan. The small pink points are that state moved by the IMU "
@@ -464,57 +443,6 @@ def _truth_figure(t, truth, curves, what, names, unit):
     return fig
 
 
-def _gt_section(state, gt, topics) -> Section:
-    """Lidar state vs ground truth, per axis, after one rigid alignment of the whole run."""
-    section = Section(
-        "How accurate is MIMOSA?", "The estimated trajectory against the simulator's ground truth.",
-        details=style.used_topics((topics["state"], "FactorGraphState, estimated pose"),
-                                  (topics["gt"], "nav_msgs/Odometry, ground truth")))
-    ts, tg = state["t"], gt["t"]
-    mask = (ts >= tg[0]) & (ts <= tg[-1])
-    if mask.sum() < 3:
-        section.summary = "There is no time overlap between the lidar state and ground truth."
-        return section
-    tq = ts[mask]
-    gt_pos = np.stack([np.interp(tq, tg, gt["pos"][:, a]) for a in range(3)], axis=1)
-    nearest = np.clip(np.searchsorted(tg, tq), 1, tg.size - 1)
-    nearest -= (tq - tg[nearest - 1]) < (tg[nearest] - tq)  # pick the closer neighbour
-    gt_rot = quat_to_matrix(gt["quat"][nearest])
-    est_pos, est_rot = state["pos"][mask], quat_to_matrix(state["quat"][mask])
-
-    r, tr = umeyama(est_pos, gt_pos)
-    est_pos_al = est_pos @ r.T + tr
-    est_rot_al = r @ est_rot  # rotate each estimated orientation into the GT frame
-
-    pos_err = est_pos_al - gt_pos
-    gt_rpy = _unwrapped_rpy(gt_rot)
-    rpy_err = wrap_deg(matrix_to_rpy_deg(est_rot_al) - gt_rpy)
-    rel = np.einsum("nji,njk->nik", gt_rot, est_rot_al)  # R_gt^T R_est
-    ang_err = np.degrees(np.arccos(np.clip((np.trace(rel, axis1=1, axis2=2) - 1) / 2, -1, 1)))
-    pos_norm = np.linalg.norm(pos_err, axis=1)
-    path = float(np.linalg.norm(np.diff(gt_pos, axis=0), axis=1).sum())
-    t = tq - ts[0]
-
-    section.chips = [
-        Chip("path length", f"{path:.0f} m"),
-        Chip("position error (RMSE)", f"{np.sqrt((pos_norm**2).mean()):.3f} m"),
-        Chip("largest position error", f"{pos_norm.max():.3f} m"),
-        Chip("rotation error (RMSE)", f"{np.sqrt((ang_err**2).mean()):.3f}°"),
-    ]
-    caption = "Left: the black truth should lie on the blue points. Right: the difference, where closer to zero is better."
-    section.plots = [
-        Plot("Position", caption,
-             _truth_figure(t, gt_pos, [("MIMOSA", style.BLUE, est_pos_al, pos_err)], "Position", AXES, "m")),
-        Plot("Rotation", caption,
-             _truth_figure(t, gt_rpy, [("MIMOSA", style.BLUE, gt_rpy + rpy_err, rpy_err)], "Rotation", RPY, "deg")),
-    ]
-    section.details += (
-        "<p>The whole run is first aligned to ground truth with one rigid transform (Umeyama, on positions). The errors "
-        "therefore show drift and shape differences, not the offset between the two start frames. The rotation RMSE uses "
-        "the angle of the relative rotation.</p>")
-    return section
-
-
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("bag", type=Path, help="ROS 2 bag directory (or .mcap/.db3 file)")
@@ -555,8 +483,12 @@ def main() -> None:
     names = dict(cloud=args.cloud_topic, state=args.state_topic, gt=args.gt_topic, correction=args.correction_topic,
                  imu_delta=args.imu_delta_topic)
     notes = [f"{t} (needs a MIMOSA build with -DMIMOSA_VERBOSE=ON)" if t in verbose_topics else t for t in missing]
-    style.write_page(out, "Lidar report", bag.name, build_sections(cloud_t, state, gt, correction, imu_delta, names),
-                     missing=notes, embed_plotly=args.embed_plotly)
+    # Without point clouds, the lidar state is the only record of the scans
+    scan_t, scan_topic = (cloud_t, args.cloud_topic) if cloud_t.size else (state["t"], args.state_topic)
+    info = [("Recording name", bag.name), ("Topic name", scan_topic),
+            ("Length", f"{scan_t.max() - scan_t.min():.1f} s"), ("Number of scans", f"{scan_t.size:,}")]
+    style.write_page(out, "Lidar Report", "", build_sections(cloud_t, state, gt, correction, imu_delta, names),
+                     missing=notes, info=info, embed_plotly=args.embed_plotly)
     print(f"wrote {out}")
 
 
