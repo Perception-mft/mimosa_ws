@@ -1,6 +1,6 @@
-"""Shared look of the IMU and lidar bag reports: colors, figure layout and the HTML page.
+"""Shared look of the MIMOSA, IMU and lidar bag reports: colors, figure layout and the HTML page.
 
-Colors mean the same thing in both reports: blue is what MIMOSA (or the sensor) says, orange and aqua are
+Colors mean the same thing in all reports: blue is what MIMOSA (or the sensor) says, orange and aqua are
 the alternatives it is compared with, and black is always the truth.
 Every sample is drawn as one point, joined by a thin line.
 """
@@ -253,7 +253,7 @@ code{font-size:.92em;overflow-wrap:anywhere}
 # Browsers keep only about 16 WebGL contexts and silently blank the oldest plots beyond that, and each figure needs
 # three. So a figure is drawn when it scrolls into view and its contexts are released when it leaves.
 DRAW_SCRIPT = """
-const config = {displaylogo: false, responsive: true, scrollZoom: false};
+const config = {displaylogo: false, responsive: true, scrollZoom: "gl3d"};  // 3D plots only
 const visible = new Set();
 function draw(div) {
   if (div.dataset.drawn) return;
