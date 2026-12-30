@@ -13,10 +13,9 @@ from pathlib import Path
 
 import numpy as np
 
-BLUE, ORANGE, AQUA, VIOLET, MAGENTA = "#257de0", "#f47230", "#00b894", "#6a4ce2", "#ee7fac"
+BLUE, ORANGE, AQUA, VIOLET = "#257de0", "#f47230", "#00b894", "#6a4ce2"
 LATE = "#dc3c3d"
 INK, MUTED, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
-PALE = "#b9bec6"  # noisy context drawn behind the other series
 FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif'
 LATE_FACTOR = 1.5  # a message is late when its interval exceeds this many median intervals
 PANEL_HEIGHT = 190
@@ -76,16 +75,40 @@ def panels(rows: int, cols: int, titles: list[str], *, x_title: str = TIME_LABEL
     return fig
 
 
-def add_points(fig, x, y, name, row, col, color, *, size=4, legend=None):
+def _add_swatch(fig, name, row, col, color, mode):
+    """Legend entry of a faint series, which would be unreadable at the opacity of the series itself."""
+    import plotly.graph_objects as go
+
+    fig.add_trace(go.Scattergl(x=[None], y=[None], mode=mode, name=name, legendgroup=name, opacity=0.5,
+                               line=dict(color=color, width=1), marker=dict(color=color)), row=row, col=col)
+
+
+def add_points(fig, x, y, name, row, col, color, *, size=4, legend=None, opacity=1.0):
     """Add one point per sample, joined by a thin line."""
     import plotly.graph_objects as go
 
     if legend is None:  # one entry per name
         legend = all(trace.name != name for trace in fig.data)
+    if legend and opacity < 1:
+        _add_swatch(fig, name, row, col, color, "lines+markers")
+        legend = False
     fig.add_trace(go.Scattergl(x=x, y=y, mode="lines+markers", name=name, legendgroup=name, showlegend=legend,
+                               opacity=opacity,
                                line=dict(color=color, width=1),
                                marker=dict(color=color, size=size, line=dict(width=0)),
                                hovertemplate="%{y:.4g}"), row=row, col=col)
+
+
+def add_line(fig, x, y, name, row, col, color, *, width=2, opacity=1.0):
+    """Add a line without points, so that its opacity adds up less where samples overlap."""
+    import plotly.graph_objects as go
+
+    if opacity < 1 and all(trace.name != name for trace in fig.data):
+        _add_swatch(fig, name, row, col, color, "lines")
+
+    fig.add_trace(go.Scattergl(x=x, y=y, mode="lines", name=name, legendgroup=name, opacity=opacity,
+                               showlegend=all(trace.name != name for trace in fig.data),
+                               line=dict(color=color, width=width), hovertemplate="%{y:.4g}"), row=row, col=col)
 
 
 def zero_line(fig, row, col):
@@ -118,6 +141,64 @@ def timing_panel(fig, row, col, x, y, name, unit, min_half_span, late, what="mes
                 marker=dict(color=color, size=size, line=dict(color="white", width=1 if size > 4 else 0)),
                 hovertemplate="%{y:.4g} " + unit), row=row, col=col)
     fig.update_yaxes(title_text=f"{name} [{unit}]", range=readable_range(y, min_half_span), row=row, col=col)
+
+
+def derivative(t: np.ndarray, values: np.ndarray) -> np.ndarray:
+    """Time derivative of values sampled at t [s], as the slope from the previous sample; belongs to t[1:].
+
+    NaN where the time does not advance.
+    """
+    step = np.diff(t)
+    return np.divide(np.diff(values), step, out=np.full(step.shape, np.nan), where=step > 0)
+
+
+def timing_figure(t: np.ndarray, dt_ms: np.ndarray, rate_hz: np.ndarray, what: str):
+    """Interval, rate and the first and second time derivatives of the interval; t [s] is the end of each interval."""
+    first = derivative(t, dt_ms)
+    second = derivative(t[1:], first)
+    median_ms = float(np.median(dt_ms))
+    late = dt_ms > LATE_FACTOR * median_ms
+    valid = np.isfinite(rate_hz)
+    rate = float(np.median(rate_hz[valid])) if valid.any() else 1.0
+    # Axes always span at least a 10 % interval change from one message to the next, so a steady rate looks flat
+    span_ms = max(0.1 * median_ms, 1e-3)
+    fig = panels(2, 2, [f"Time between {what}s Δt", f"{what.capitalize()} rate 1/Δt",
+                        "First derivative of Δt", "Second derivative of Δt"])
+    for row, col, skip, values, name, unit, half_span in (
+        (1, 1, 0, dt_ms, "Δt", "ms", span_ms),
+        (1, 2, 0, rate_hz, "rate", "Hz", 0.1 * rate),
+        (2, 1, 1, first, "d(Δt)/dt", "ms/s", span_ms * rate),
+        (2, 2, 2, second, "d²(Δt)/dt²", "ms/s²", span_ms * rate**2),
+    ):
+        timing_panel(fig, row, col, t[skip:], values, name, unit, half_span, late[skip:], what)
+    return fig
+
+
+DERIVATIVE_DETAILS = (
+    "The lower panels are the first and second time derivatives of the Δt plot: the change of Δt since the previous "
+    "point divided by the time between the two points, then the same applied to the first derivative.")
+
+
+def rate_histogram(rate_hz: np.ndarray, what: str, bins: int | None = None):
+    """Number of messages at each rate, on a log scale."""
+    import plotly.graph_objects as go
+
+    rate_hz = rate_hz[np.isfinite(rate_hz)]
+    rate = float(np.median(rate_hz)) if rate_hz.size else 1.0
+    fig = panels(1, 1, [f"Number of {what}s at each rate (log scale)"], x_title="rate [Hz]", panel_height=240)
+    low, high = readable_range(rate_hz, 0.1 * rate)
+    size = (high - low) / 60
+    # One bin is centered on the typical rate, so rounding noise in a steady rate does not split it over two bars
+    start = rate - (np.ceil((rate - low) / size) + 0.5) * size
+    binning = {"nbinsx": bins} if bins is not None else {"xbins": {"start": start, "end": high + size, "size": size}}
+    fig.add_trace(go.Histogram(x=rate_hz, marker={"color": BLUE, "cornerradius": 4}, showlegend=False,
+                               hovertemplate=f"%{{y:,}} {what}s<extra></extra>", **binning))
+    fig.update_xaxes(range=[low, high])
+    # Start below 1 so that a bar with a single message still has a height
+    fig.update_yaxes(type="log", title_text=f"number of {what}s", nticks=None, dtick=1,
+                     range=[-0.5, np.log10(max(rate_hz.size, 1)) + 0.3])
+    fig.update_layout(bargap=0.08, margin={"t": 44}, height=340)
+    return fig
 
 
 def timing_chips(dt_s: np.ndarray, what: str) -> list[Chip]:

@@ -29,7 +29,7 @@ DEFAULT_LONG_TERM_BIAS_TOPIC = "/sensing/imu/imu_error_components/bias_long_term
 DEFAULT_SHORT_TERM_BIAS_TOPIC = "/sensing/imu/imu_error_components/bias_short_term"
 DEFAULT_ERROR_TOPIC = "/sensing/imu/imu_error_values"
 RAD2DEG = 180.0 / math.pi
-# (title, plot unit, plot units per SI unit, estimate field in GraphManagerDebug, injected field in Imu)
+# (title, plot unit, plot units per SI unit, estimate field in GraphManagerDebug, error field in Imu)
 BIAS_KINDS = (
     ("Accelerometer", "m/s²", 1.0, "acc_bias", "linear_acceleration"),
     ("Gyroscope", "deg/s", RAD2DEG, "gyro_bias", "angular_velocity"),
@@ -72,11 +72,11 @@ class ReportOptions:
         parser.add_argument("--bias-topic", default=DEFAULT_BIAS_TOPIC,
                             help="MIMOSA GraphManagerDebug topic with the estimated biases")
         parser.add_argument("--long-term-bias-topic", default=DEFAULT_LONG_TERM_BIAS_TOPIC,
-                            help="Imu topic with the injected long-term bias")
+                            help="Imu topic with the long-term bias")
         parser.add_argument("--short-term-bias-topic", default=DEFAULT_SHORT_TERM_BIAS_TOPIC,
-                            help="Imu topic with the injected short-term bias")
+                            help="Imu topic with the short-term bias")
         parser.add_argument("--error-topic", default=DEFAULT_ERROR_TOPIC,
-                            help="Imu topic with the total injected error (all components)")
+                            help="Imu topic with the total error (all components)")
         args = parser.parse_args()
         if not args.bag.exists():
             parser.error(f"bag path does not exist: {args.bag}")
@@ -117,25 +117,12 @@ class ImuSamples:
                 values[axis] = [values[axis][index] for index in order]
 
     def timing_series(self):
-        """Return rate, delta time, and two successive differences of delta time.
-
-        Values are aligned to elapsed_s[1:], [1:], [2:], and [3:], respectively.
-        Differences stay in integer nanoseconds until the final unit conversion.
-        """
-        intervals_ns = [
-            right - left for left, right in zip(self.timestamps_ns, self.timestamps_ns[1:])
-        ]
-        first_diff_ns = [right - left for left, right in zip(intervals_ns, intervals_ns[1:])]
-        second_diff_ns = [right - left for left, right in zip(first_diff_ns, first_diff_ns[1:])]
-        intervals = np.asarray(intervals_ns, dtype=np.float64)
+        """Return rate [Hz] and delta time [ms], both aligned to elapsed_s[1:]; a repeated stamp has a NaN rate."""
+        intervals = np.asarray([right - left for left, right in zip(self.timestamps_ns, self.timestamps_ns[1:])],
+                               dtype=np.float64)
         rates_hz = np.full(intervals.shape, np.nan)
         np.divide(SEC2NANOSEC, intervals, out=rates_hz, where=intervals > 0)
-        return (
-            rates_hz,
-            intervals * NANOSEC2MILLISEC,
-            np.asarray(first_diff_ns, dtype=np.float64) * NANOSEC2MILLISEC,
-            np.asarray(second_diff_ns, dtype=np.float64) * NANOSEC2MILLISEC,
-        )
+        return rates_hz, intervals * NANOSEC2MILLISEC
 
 
 class ImuBagReader:
@@ -294,75 +281,54 @@ class ImuReport:
     def _bias_section(self, biases: dict[str, BiasSeries]) -> style.Section:
         options = self.options
         long_term = biases.get(options.long_term_bias_topic)
-        # Drawn in this order, so the noisy total error stays behind the biases.
-        curves = [(series, name, color, size) for series, name, color, size in (
-            (biases.get(options.error_topic), "all injected errors (total)", style.PALE, 2),
+        # Drawn in this order, so the noisy total error stays behind the biases. Its opacity is per point and adds up
+        # where points overlap, so it is very low. The biases have no point size: they are drawn as plain lines.
+        curves = [(series, name, color, size, opacity) for series, name, color, size, opacity in (
+            (biases.get(options.error_topic), "all errors (total)", style.MUTED, 2, 0.06),
             (add_biases(long_term, biases.get(options.short_term_bias_topic)),
-             "injected long + short-term bias", style.ORANGE, 2),
-            (long_term, "injected long-term bias", style.INK, 2),
-            (biases[options.bias_topic], "MIMOSA estimate", style.BLUE, 4),
+             "long + short-term bias", style.ORANGE, None, 0.12),
+            (long_term, "long-term bias", style.INK, None, 0.4),
+            (biases[options.bias_topic], "MIMOSA estimate", style.BLUE, 4, 1.0),
         ) if series is not None]
 
         titles = [f"{name} bias {axis.upper()}" for axis in AXES for name, *_ in BIAS_KINDS]
         fig = style.panels(3, 2, titles)
         for row, axis in enumerate(AXES, start=1):
             for col, (_, unit, scale, _, _) in enumerate(BIAS_KINDS, start=1):
-                for series, name, color, size in curves:
-                    style.add_points(fig, series.elapsed_s, series.values[col - 1][:, row - 1] * scale,
-                                     name, row, col, color, size=size)
+                for series, name, color, size, opacity in curves:
+                    values = series.values[col - 1][:, row - 1] * scale
+                    if size is None:
+                        style.add_line(fig, series.elapsed_s, values, name, row, col, color, opacity=opacity)
+                    else:
+                        style.add_points(fig, series.elapsed_s, values, name, row, col, color, size=size,
+                                         opacity=opacity)
                 fig.update_yaxes(title_text=f"{'acc' if col == 1 else 'gyro'} bias {axis} [{unit}]", row=row, col=col)
-        caption = ("The closer the blue points are to the injected bias, the better the estimate. "
+        caption = ("The closer the blue points are to the bias, the better the estimate. "
                    "Click a legend entry to hide or show that curve."
                    if len(curves) > 1 else
-                   "The injected errors were not recorded in this bag, so only the estimate is shown. "
+                   "The errors were not recorded in this bag, so only the estimate is shown. "
                    "A good estimate settles to a steady value.")
         topics = [(topic, role) for topic, role in (
             (options.bias_topic, "MIMOSA estimate"),
-            (options.long_term_bias_topic, "injected long-term bias"),
-            (options.short_term_bias_topic, "injected short-term bias"),
-            (options.error_topic, "all injected errors"),
+            (options.long_term_bias_topic, "long-term bias"),
+            (options.short_term_bias_topic, "short-term bias"),
+            (options.error_topic, "all errors"),
         ) if topic in biases]
-        details = ("<p>Long + short-term bias is the sum of the two injected bias topics at equal header stamps. "
-                   "All injected errors is the measured value minus the error-free value for each message: biases, "
+        details = ("<p>Long + short-term bias is the sum of the two bias topics at equal header stamps. "
+                   "All errors is the measured value minus the error-free value for each message: biases, "
                    "misalignment, white noise, gyroscope g-sensitivity and any other enabled effect.</p>" if len(curves) > 1 else "")
         return style.Section(
             "IMU Bias Estimation",
             "A bias is a slowly changing offset the sensor adds to every reading. MIMOSA has to estimate it and "
             "remove it.",
-            [style.Plot("Estimated bias and injected errors", caption + " Each panel has its own scale.", fig)],
+            [style.Plot("Estimated bias and errors", caption + " Each panel has its own scale.", fig)],
             topics=style.used_topics(*topics), details=details)
 
     def _timing_section(self, samples: ImuSamples) -> style.Section:
-        import plotly.graph_objects as go
-
         t = np.asarray(samples.elapsed_s)
-        rates_hz, intervals_ms, first_diff_ms, second_diff_ms = samples.timing_series()
-        median_ms = float(np.median(intervals_ms))
-        late = intervals_ms > style.LATE_FACTOR * median_ms
-        valid = np.isfinite(rates_hz)
-
-        fig = style.panels(2, 2, ["Time between messages Δt", "Message rate 1/Δt",
-                                  "Δt[i] − Δt[i−1]", "Δt[i] − 2Δt[i−1] + Δt[i−2]"])
-        rate = float(np.median(rates_hz[valid])) if valid.any() else 1.0
-        tolerance_ms = max(0.1 * median_ms, 1e-3)
-        for row, col, offset, values, name, unit, half_span in (
-            (1, 1, 1, intervals_ms, "Δt", "ms", tolerance_ms), (1, 2, 1, rates_hz, "rate", "Hz", 0.1 * rate),
-            (2, 1, 2, first_diff_ms, "Δt[i] − Δt[i−1]", "ms", tolerance_ms), (2, 2, 3, second_diff_ms, "Δt[i] − 2Δt[i−1] + Δt[i−2]", "ms", tolerance_ms),
-        ):
-            style.timing_panel(fig, row, col, t[offset:], values, name, unit, half_span, late[offset - 1:])
-
-        histogram = style.panels(1, 1, ["Number of messages at each rate (log scale)"], x_title="rate [Hz]",
-                                 panel_height=240)
-        low, high = style.readable_range(rates_hz, 0.1 * rate)
-        bins = ({"nbinsx": self.options.bins} if self.options.bins is not None else
-                {"xbins": {"start": low, "end": high, "size": (high - low) / 60}})
-        histogram.add_trace(go.Histogram(x=rates_hz[valid], marker={"color": style.BLUE, "cornerradius": 4},
-                                         showlegend=False, hovertemplate="%{y:,} messages<extra></extra>", **bins))
-        histogram.update_xaxes(range=[low, high])
-        # Start below 1 so that a bar with a single message still has a height
-        histogram.update_yaxes(type="log", title_text="number of messages", nticks=None, dtick=1,
-                               range=[-0.5, np.log10(max(valid.sum(), 1)) + 0.3])
-        histogram.update_layout(bargap=0.08, margin={"t": 44}, height=340)
+        rates_hz, intervals_ms = samples.timing_series()
+        fig = style.timing_figure(t[1:], intervals_ms, rates_hz, "message")
+        histogram = style.rate_histogram(rates_hz, "message", self.options.bins)
         return style.Section(
             "Message Timing Analysis",
             "Timing from the message header stamps only.",
@@ -372,20 +338,20 @@ class ImuReport:
                         "Healthy timing is a single bar. The log scale keeps even one slow message visible.", histogram)],
             chips=style.timing_chips(intervals_ms / 1e3, "messages"),
             topics=style.used_topics((self.options.topic, "header stamps")),
-            details=f"<p>A message is late when Δt is more than {style.LATE_FACTOR:g} times the median Δt. The lower panels show "
-            "Δt[i] − Δt[i−1] and Δt[i] − 2Δt[i−1] + Δt[i−2]. Messages with a repeated or backward stamp have no rate "
-            "and are left out of the rate plots.</p>")
+            details=f"<p>A message is late when Δt is more than {style.LATE_FACTOR:g} times the median Δt. "
+            f"{style.DERIVATIVE_DETAILS} Messages with a repeated or backward stamp have no rate or derivative "
+            "and are left out of those plots.</p>")
 
     def run(self) -> Path:
         samples = ImuBagReader(self.options).read()
         print("Building plots ...", flush=True)
         estimate_fields = tuple(kind[3] for kind in BIAS_KINDS)
-        injected_fields = tuple(kind[4] for kind in BIAS_KINDS)
+        error_fields = tuple(kind[4] for kind in BIAS_KINDS)
         biases = read_biases(self.options, {
             self.options.bias_topic: estimate_fields,
-            self.options.long_term_bias_topic: injected_fields,
-            self.options.short_term_bias_topic: injected_fields,
-            self.options.error_topic: injected_fields,
+            self.options.long_term_bias_topic: error_fields,
+            self.options.short_term_bias_topic: error_fields,
+            self.options.error_topic: error_fields,
         }, samples)
         sections = self.build_sections(samples, biases)
         output = self.options.output_path
