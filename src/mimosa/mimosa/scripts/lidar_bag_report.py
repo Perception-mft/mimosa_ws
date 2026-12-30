@@ -3,11 +3,12 @@
 
 Reads the lidar PointCloud2 topic (header stamps only), ``/debug/lidar/state``
 (FactorGraphState, the record of the scans when there are no point clouds) and
-the lidar innovation (``/mimosa_node/lidar/geometric/pose_correction``), and
+the lidar innovation (``/mimosa_node/lidar/geometric/pose_innovation``), and
 writes one self-contained, interactive Plotly HTML report: point cloud timing
-and, when available, the innovation. The IMU prediction
+and, when available, the innovation and the IMU bias innovation
+(``/mimosa_node/graph/imu_bias_innovation``). The IMU prediction
 (``/mimosa_node/lidar/manager/imu_prediction``) and ground truth
-(``/awsim/gt/odometry``) give the true innovation it is compared with. The two
+(``/awsim/gt/odometry``) give the true innovation it is compared with. The
 MIMOSA topics are only published by -DMIMOSA_VERBOSE=ON builds.
 
 Run with ROS 2 and the workspace sourced, using the venv that has plotly:
@@ -29,8 +30,10 @@ from report_style import Chip, Plot, Section
 CLOUD_TOPIC = "/awsim/sensing/lidar/front/pointcloud_raw"
 STATE_TOPIC = "/debug/lidar/state"
 GT_TOPIC = "/awsim/gt/odometry"
-CORRECTION_TOPIC = "/mimosa_node/lidar/geometric/pose_correction"
+CORRECTION_TOPIC = "/mimosa_node/lidar/geometric/pose_innovation"
+OLD_CORRECTION_TOPIC = "/mimosa_node/lidar/geometric/pose_correction"  # its name in older bags
 IMU_DELTA_TOPIC = "/mimosa_node/lidar/manager/imu_prediction"
+BIAS_INNOVATION_TOPIC = "/mimosa_node/graph/imu_bias_innovation"
 AXES = ("x", "y", "z")
 
 
@@ -58,6 +61,17 @@ def read_bag(bag: Path, storage_id: str, topics: list[str]) -> tuple[dict, dict]
         topic, data, stamp = reader.read_next()
         out[topic].append((stamp, deserialize_message(data, classes[topic])))
     return out, types
+
+
+def bag_topics(bag: Path, storage_id: str) -> set[str]:
+    """Names of all topics in the bag."""
+    import rosbag2_py
+
+    if storage_id == "auto":
+        storage_id = "mcap" if list(bag.glob("*.mcap")) or bag.suffix == ".mcap" else "sqlite3"
+    reader = rosbag2_py.SequentialReader()
+    reader.open(rosbag2_py.StorageOptions(uri=str(bag), storage_id=storage_id), rosbag2_py.ConverterOptions("", ""))
+    return {t.name for t in reader.get_all_topics_and_types()}
 
 
 def stamp_s(bag_ns: int, msg) -> float:
@@ -133,6 +147,15 @@ def extract_imu_delta(msgs) -> dict[str, np.ndarray]:
         rot=vec("rotation"),
         pos=vec("position"),
     )
+
+
+def extract_bias_innovation(msgs) -> dict[str, np.ndarray]:
+    """ImuBiasInnovation messages; accelerometer in m/s^2, gyroscope in deg/s."""
+    def vec(field, scale=1.0):
+        return scale * np.array([(getattr(m, field).x, getattr(m, field).y, getattr(m, field).z) for _, m in msgs])
+
+    return dict(t=np.array([stamp_s(b, m) for b, m in msgs]), acc=vec("accelerometer"),
+                gyro=vec("gyroscope", 180.0 / np.pi))
 
 
 def extract_gt(msgs) -> dict[str, np.ndarray]:
@@ -224,13 +247,15 @@ def true_innovation(t: np.ndarray, state, imu, gt) -> tuple[np.ndarray, np.ndarr
 
 
 # --------------------------------------------------------------------------- sections
-def build_sections(cloud_t, correction, truth, topics) -> list[Section]:
-    """The input timing first, then the lidar innovation."""
+def build_sections(cloud_t, correction, truth, bias, topics) -> list[Section]:
+    """The input timing first, then the lidar innovation and the bias innovation that follows from it."""
     sections = []
     if cloud_t.size:
         sections.append(_rate_section(cloud_t, topics))
     if correction is not None and correction["t"].size:
         sections.append(_innovation_section(correction, truth, topics))
+    if bias is not None:
+        sections.append(_bias_innovation_section(bias, topics))
     return sections
 
 
@@ -338,6 +363,36 @@ def _innovation_section(corr, truth, topics) -> Section:
         details=details)
 
 
+def _bias_innovation_section(bias, topics) -> Section:
+    """Change of the accelerometer and gyroscope bias estimates at every update."""
+    t = bias["t"] - bias["t"][0]
+    kinds = (("Accelerometer", "acc", "m/s²", bias["acc"]), ("Gyroscope", "gyro", "deg/s", bias["gyro"]))
+    chips = [Chip("updates", f"{t.size:,}")]
+    fig = style.panels(3, 2, [f"{name} bias innovation {axis}" for axis in AXES for name, *_ in kinds])
+    for col, (name, label, unit, values) in enumerate(kinds, start=1):
+        size = np.linalg.norm(values, axis=1)
+        chips += [Chip(f"typical {name.lower()}", f"{np.median(size):.2g} {unit}"),
+                  Chip(f"largest {name.lower()}", f"{size.max():.2g} {unit}")]
+        for row, axis in enumerate(AXES, start=1):
+            style.zero_line(fig, row, col)
+            style.add_points(fig, t, values[:, row - 1], "bias innovation", row, col, style.VIOLET, legend=False)
+            fig.update_yaxes(title_text=f"{label} {axis} [{unit}]", row=row, col=col)
+    return Section(
+        "IMU Bias Innovation",
+        "The IMU bias is a slowly changing offset that MIMOSA estimates and removes. The bias innovation is how much "
+        "one update changed that estimate.",
+        [Plot("Bias innovation at every update",
+              "Healthy is small scatter around zero. Values that stay on one side of zero mean the estimate is still "
+              "moving in that direction, and a spike means one update changed the bias abruptly.", fig)],
+        chips=chips,
+        topics=style.used_topics((topics["bias"], "ImuBiasInnovation")),
+        details="<p>The bias innovation is the bias estimate after the update minus the bias predicted before it. The "
+        "predicted bias is the estimate at the previous graph state, because the bias model is constant. No sensor "
+        "measures the bias directly: the optimizer infers it from the pose innovation. So this is the change that was "
+        "applied, already weighted by the uncertainties. The typical and largest values are the size of the vector over "
+        "x, y and z. LiDAR and radar updates are both included.</p>")
+
+
 def main() -> None:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("bag", type=Path, help="ROS 2 bag directory (or .mcap/.db3 file)")
@@ -347,12 +402,18 @@ def main() -> None:
     p.add_argument("--gt-topic", default=GT_TOPIC, help="ground-truth nav_msgs/Odometry ('' to disable)")
     p.add_argument("--correction-topic", default=CORRECTION_TOPIC, help="LidarPoseCorrection topic ('' to disable)")
     p.add_argument("--imu-delta-topic", default=IMU_DELTA_TOPIC, help="ImuDelta topic ('' to disable)")
+    p.add_argument("--bias-innovation-topic", default=BIAS_INNOVATION_TOPIC,
+                   help="ImuBiasInnovation topic ('' to disable)")
     p.add_argument("--storage-id", default="auto", help="auto, mcap or sqlite3")
     p.add_argument("--embed-plotly", action="store_true", help="embed plotly.js (offline, +3.5 MB) instead of CDN")
     args = p.parse_args()
 
     bag = args.bag.resolve()
-    verbose_topics = [t for t in (args.correction_topic, args.imu_delta_topic) if t]
+    if args.correction_topic == CORRECTION_TOPIC:
+        recorded = bag_topics(bag, args.storage_id)
+        if CORRECTION_TOPIC not in recorded and OLD_CORRECTION_TOPIC in recorded:
+            args.correction_topic = OLD_CORRECTION_TOPIC
+    verbose_topics = [t for t in (args.correction_topic, args.imu_delta_topic, args.bias_innovation_topic) if t]
     topics = [args.state_topic] + ([args.gt_topic] if args.gt_topic else []) + verbose_topics
     data, _ = read_bag(bag, args.storage_id, topics)
     cloud_t = read_cloud_stamps(bag, args.storage_id, args.cloud_topic)
@@ -365,6 +426,8 @@ def main() -> None:
 
     state = extract_state(data[args.state_topic]) if data.get(args.state_topic) else None
     correction = extract_correction(data[args.correction_topic]) if data.get(args.correction_topic) else None
+    bias = (extract_bias_innovation(data[args.bias_innovation_topic])
+            if data.get(args.bias_innovation_topic) else None)
     truth = None
     if correction and state and data.get(args.gt_topic) and data.get(args.imu_delta_topic):
         truth = true_innovation(correction["t"], state, extract_imu_delta(data[args.imu_delta_topic]),
@@ -378,13 +441,13 @@ def main() -> None:
     bag_dir = bag.parent if bag.is_file() else bag
     out = args.output or bag_dir / "lidar_report.html"
     names = dict(cloud=args.cloud_topic, state=args.state_topic, gt=args.gt_topic, correction=args.correction_topic,
-                 imu_delta=args.imu_delta_topic)
+                 imu_delta=args.imu_delta_topic, bias=args.bias_innovation_topic)
     notes = [f"{t} (needs a MIMOSA build with -DMIMOSA_VERBOSE=ON)" if t in verbose_topics else t for t in missing]
     # Without point clouds, the lidar state is the only record of the scans
     scan_t, scan_topic = (cloud_t, args.cloud_topic) if cloud_t.size else (state["t"], args.state_topic)
     info = [("Recording name", bag.name), ("Topic name", scan_topic),
             ("Length", f"{scan_t.max() - scan_t.min():.1f} s"), ("Number of scans", f"{scan_t.size:,}")]
-    style.write_page(out, "Lidar Report", "", build_sections(cloud_t, correction, truth, names),
+    style.write_page(out, "Lidar Report", "", build_sections(cloud_t, correction, truth, bias, names),
                      missing=notes, info=info, embed_plotly=args.embed_plotly)
     print(f"wrote {out}")
 

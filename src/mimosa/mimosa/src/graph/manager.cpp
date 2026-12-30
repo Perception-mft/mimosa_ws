@@ -50,13 +50,16 @@ Manager::Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager)
   publishMode(uas_msgs::msg::ModeEnum::INITIALIZATION);
 
 #ifdef MIMOSA_VERBOSE
-  // Verbose builds only (-DMIMOSA_VERBOSE=ON): status publishing is compiled out otherwise.
+  // Verbose builds only (-DMIMOSA_VERBOSE=ON): the status and the IMU bias innovation are not published otherwise.
   // Latched system status, republished periodically so sensor connection timeouts are reported.
   pub_status_ = pnh.create_publisher<uas_msgs::msg::SystemStatus>(
     "/mast/navigation/status", rclcpp::QoS(1).reliable().transient_local());
   status_timer_ = pnh.create_wall_timer(
     std::chrono::duration<double>(1.0 / config_.status_publish_rate), [this]() { publishStatus(); });
   publishStatus();
+
+  pub_imu_bias_innovation_ = pnh.create_publisher<mimosa_msgs::msg::ImuBiasInnovation>(
+    "graph/imu_bias_innovation", 10);
 #endif
 
   imu_manager_->setMeasurementCallback([this](const double ts) { handleImuMeasurement(ts); });
@@ -615,6 +618,9 @@ Manager::DeclarationResult Manager::declareNoLock(
 #endif
   logger_->trace("After smoother update");
 
+  // The bias model is constant, so the bias of the previous state is the prediction for this one
+  const auto predicted_bias = state_.imuBias();
+
   ts_key_map_[ts] = key;  // This is the key without the character
   optimized_values_ = smoother_->calculateEstimate();
   logger_->trace("Calculated optimized values with {} values", optimized_values_.size());
@@ -637,6 +643,7 @@ Manager::DeclarationResult Manager::declareNoLock(
     const auto v = smoother_->calculateEstimate<V3D>(V(key));
     debug_msg_.diff_against_imu_prior_vel_cm_p_s =
       (v - propagated_state.velocity()).norm() * 100;  // Convert to cm/s
+    publishImuBiasInnovation(predicted_bias);
 
     publishResults();
   }
@@ -792,7 +799,9 @@ void Manager::defineNoLock(
   optimized_values = optimized_values_;
 
   // Update the current state
+  const auto predicted_bias = state_.imuBias();
   updateStateToKeyTs(state_.key(), state_.ts());
+  publishImuBiasInnovation(predicted_bias);
 
   imu_manager_->setPropagationBaseState(state_);
 
@@ -993,6 +1002,20 @@ void Manager::publishResults()
   }
 
   pub_optimized_path_->publish(opt_path);
+}
+
+void Manager::publishImuBiasInnovation(const gtsam::imuBias::ConstantBias & predicted_bias)
+{
+  if (!pub_imu_bias_innovation_) return;
+
+  mimosa_msgs::msg::ImuBiasInnovation msg;
+  msg.header.stamp = toStamp(state_.ts());
+  msg.header.frame_id = config_.body_frame;
+  msg.state_index = state_.key();
+  convert(
+    V3D(state_.imuBias().accelerometer() - predicted_bias.accelerometer()), msg.accelerometer);
+  convert(V3D(state_.imuBias().gyroscope() - predicted_bias.gyroscope()), msg.gyroscope);
+  pub_imu_bias_innovation_->publish(msg);
 }
 
 void declare_config(SmootherConfig & config)

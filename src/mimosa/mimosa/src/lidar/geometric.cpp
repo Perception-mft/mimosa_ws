@@ -33,9 +33,9 @@ Geometric::Geometric(rclcpp::Node & pnh)
     pnh.create_publisher<visualization_msgs::msg::MarkerArray>("lidar/geometric/sm_correspondances_ma", 1);
   pub_debug_ = pnh.create_publisher<mimosa_msgs::msg::LidarGeometricDebug>("lidar/geometric/debug", 1);
 #ifdef MIMOSA_VERBOSE
-  // Verbose builds only (-DMIMOSA_VERBOSE=ON): the pose correction is neither computed nor published otherwise.
+  // Verbose builds only (-DMIMOSA_VERBOSE=ON): the pose innovation is neither computed nor published otherwise.
   pub_pose_correction_ = pnh.create_publisher<mimosa_msgs::msg::LidarPoseCorrection>(
-    "lidar/geometric/pose_correction", 10);
+    "lidar/geometric/pose_innovation", 10);
 #endif
   pub_map_ = pnh.create_publisher<sensor_msgs::msg::PointCloud2>("lidar/geometric/map", 1);
   pub_localizability_marker_array_ = pnh.create_publisher<visualization_msgs::msg::MarkerArray>(

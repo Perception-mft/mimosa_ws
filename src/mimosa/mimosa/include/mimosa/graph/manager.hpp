@@ -11,6 +11,7 @@
 #include "mimosa/state.hpp"
 #include "mimosa/stopwatch.hpp"
 #include "mimosa_msgs/msg/graph_manager_debug.hpp"
+#include "mimosa_msgs/msg/imu_bias_innovation.hpp"
 #include "uas_msgs/msg/mode.hpp"
 #include "uas_msgs/msg/mode_enum.hpp"
 #include "uas_msgs/msg/connection_status_enum.hpp"
@@ -125,6 +126,7 @@ private:
   rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr pub_odometry_;
   rclcpp::Publisher<geometry_msgs::msg::TransformStamped>::SharedPtr pub_transform_stamped_;
   rclcpp::Publisher<mimosa_msgs::msg::GraphManagerDebug>::SharedPtr pub_debug_;
+  rclcpp::Publisher<mimosa_msgs::msg::ImuBiasInnovation>::SharedPtr pub_imu_bias_innovation_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_optimized_path_;
   // Latched (transient local) system mode: INITIALIZATION until the graph is initialized, then NAVIGATION
   rclcpp::Publisher<uas_msgs::msg::Mode>::SharedPtr pub_mode_;
@@ -214,6 +216,8 @@ private:
   void updatePoseCovariance(const gtsam::Key key, const gtsam::Pose3 & pose);
   void publishStateEstimate(const gtsam::NavState & nav_state, const double ts);
   void publishResults();
+  // Publishes how much the bias of state_ changed from the bias predicted before the update.
+  void publishImuBiasInnovation(const gtsam::imuBias::ConstantBias & predicted_bias);
   void publishMode(const uint8_t mode);
   void publishStatus();
   inline gtsam::Key getNextKey() { return internal_key_++; }
