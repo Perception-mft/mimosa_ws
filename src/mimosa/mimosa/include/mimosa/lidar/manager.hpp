@@ -11,6 +11,7 @@
 #include "mimosa/lidar/photometric.hpp"
 #include "mimosa/sensor_manager_base.hpp"
 #include "mimosa_msgs/msg/factor_graph_state.hpp"
+#include "mimosa_msgs/msg/imu_delta.hpp"
 #include "mimosa_msgs/msg/lidar_manager_debug.hpp"
 
 // pcl_conversions
@@ -81,6 +82,7 @@ private:
   rclcpp::Publisher<sensor_msgs::msg::PointCloud2>::SharedPtr pub_points_;
   rclcpp::Publisher<mimosa_msgs::msg::LidarManagerDebug>::SharedPtr pub_debug_;
   rclcpp::Publisher<mimosa_msgs::msg::FactorGraphState>::SharedPtr pub_factor_graph_state_;
+  rclcpp::Publisher<mimosa_msgs::msg::ImuDelta>::SharedPtr pub_imu_prediction_;
   rclcpp::Publisher<nav_msgs::msg::Path>::SharedPtr pub_path_;
 
 public:

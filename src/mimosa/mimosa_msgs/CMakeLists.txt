@@ -9,10 +9,13 @@ find_package(rosidl_default_generators REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/FactorGraphState.msg"
   "msg/GraphManagerDebug.msg"
+  "msg/ImuBiasInnovation.msg"
+  "msg/ImuDelta.msg"
   "msg/ImuManagerDebug.msg"
   "msg/LidarGeometricDebug.msg"
   "msg/LidarManagerDebug.msg"
   "msg/LidarPhotometricDebug.msg"
+  "msg/LidarPoseCorrection.msg"
   "msg/RadarManagerDebug.msg"
   DEPENDENCIES geometry_msgs std_msgs)
 

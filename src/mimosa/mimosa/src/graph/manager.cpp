@@ -50,13 +50,16 @@ Manager::Manager(rclcpp::Node & pnh, mimosa::imu::Manager::Ptr imu_manager)
   publishMode(uas_msgs::msg::ModeEnum::INITIALIZATION);
 
 #ifdef MIMOSA_VERBOSE
-  // Verbose builds only (-DMIMOSA_VERBOSE=ON): status publishing is compiled out otherwise.
+  // Verbose builds only (-DMIMOSA_VERBOSE=ON): the status and the IMU bias innovation are not published otherwise.
   // Latched system status, republished periodically so sensor connection timeouts are reported.
   pub_status_ = pnh.create_publisher<uas_msgs::msg::SystemStatus>(
     "/mast/navigation/status", rclcpp::QoS(1).reliable().transient_local());
   status_timer_ = pnh.create_wall_timer(
     std::chrono::duration<double>(1.0 / config_.status_publish_rate), [this]() { publishStatus(); });
   publishStatus();
+
+  pub_imu_bias_innovation_ = pnh.create_publisher<mimosa_msgs::msg::ImuBiasInnovation>(
+    "graph/imu_bias_innovation", 10);
 #endif
 
   imu_manager_->setMeasurementCallback([this](const double ts) { handleImuMeasurement(ts); });
@@ -615,6 +618,9 @@ Manager::DeclarationResult Manager::declareNoLock(
 #endif
   logger_->trace("After smoother update");
 
+  // The bias model is constant, so the bias of the previous state is the prediction for this one
+  const auto predicted_bias = state_.imuBias();
+
   ts_key_map_[ts] = key;  // This is the key without the character
   optimized_values_ = smoother_->calculateEstimate();
   logger_->trace("Calculated optimized values with {} values", optimized_values_.size());
@@ -637,6 +643,7 @@ Manager::DeclarationResult Manager::declareNoLock(
     const auto v = smoother_->calculateEstimate<V3D>(V(key));
     debug_msg_.diff_against_imu_prior_vel_cm_p_s =
       (v - propagated_state.velocity()).norm() * 100;  // Convert to cm/s
+    publishImuBiasInnovation(predicted_bias);
 
     publishResults();
   }
@@ -792,7 +799,9 @@ void Manager::defineNoLock(
   optimized_values = optimized_values_;
 
   // Update the current state
+  const auto predicted_bias = state_.imuBias();
   updateStateToKeyTs(state_.key(), state_.ts());
+  publishImuBiasInnovation(predicted_bias);
 
   imu_manager_->setPropagationBaseState(state_);
 
@@ -904,38 +913,55 @@ void Manager::initializeGraph(
 
 void Manager::publishStateEstimate(const gtsam::NavState & nav_state, const double ts)
 {
+  // The transform tree always goes navigation -> map -> body, see publishResults().
   broadcastTransform(
     tf2_broadcaster_, nav_state.pose(), config_.map_frame, config_.body_frame, ts);
 
+  gtsam::Rot3 R_O_W;  // output frame O: the map, or the navigation frame
+  std::string output_frame = config_.map_frame;
+  const auto & preintegration = imu_manager_->config().preintegration;
+  if (preintegration.use_estimated_gravity) {
+    R_O_W = levellingRotation(state_.gravity(), preintegration.gravity);
+    output_frame = config_.navigation_frame;
+  }
+  const gtsam::Pose3 output_pose = gtsam::Pose3(R_O_W, V3D::Zero()) * nav_state.pose();
+
   static nav_msgs::msg::Path path;
-  path.header.frame_id = config_.map_frame;
-  publishPath(pub_path_, path, nav_state.pose(), ts);
+  path.header.frame_id = output_frame;
+  publishPath(pub_path_, path, output_pose, ts);
 
   // Write the exact published output to the trajectory logger.
-  const gtsam::Quaternion q = nav_state.pose().rotation().toQuaternion();
+  const gtsam::Quaternion q = output_pose.rotation().toQuaternion();
   trajectory_logger_->info(
-    "{} {} {} {} {} {} {} {}", ts, nav_state.pose().translation().x(),
-    nav_state.pose().translation().y(), nav_state.pose().translation().z(), q.x(), q.y(), q.z(),
+    "{} {} {} {} {} {} {} {}", ts, output_pose.translation().x(),
+    output_pose.translation().y(), output_pose.translation().z(), q.x(), q.y(), q.z(),
     q.w());
 
   static nav_msgs::msg::Odometry odometry;
   if (pub_odometry_->get_subscription_count()) {
-    odometry.header.frame_id = config_.map_frame;
+    odometry.header.frame_id = output_frame;
     odometry.child_frame_id = config_.body_frame;
     odometry.header.stamp = toStamp(ts);
-    convert(nav_state.pose(), odometry.pose.pose);
+    convert(output_pose, odometry.pose.pose);
     // IMU-rate predictions carry the covariance of the graph state they are propagated from.
     std::copy(pose_covariance_.begin(), pose_covariance_.end(), odometry.pose.covariance.begin());
-    convert(nav_state.velocity(), odometry.twist.twist.linear);
+    if (preintegration.use_estimated_gravity) {
+      gtsam::Matrix6 to_output = gtsam::Matrix6::Zero();
+      to_output.block<3, 3>(0, 0) = R_O_W.matrix();
+      to_output.block<3, 3>(3, 3) = R_O_W.matrix();
+      Eigen::Map<Eigen::Matrix<double, 6, 6, Eigen::RowMajor>> covariance(odometry.pose.covariance.data());
+      covariance = (to_output * covariance * to_output.transpose()).eval();
+    }
+    convert(V3D(R_O_W * nav_state.velocity()), odometry.twist.twist.linear);
     pub_odometry_->publish(odometry);
   }
 
   static geometry_msgs::msg::TransformStamped ts_frame_child;
   if (pub_transform_stamped_->get_subscription_count()) {
-    ts_frame_child.header.frame_id = config_.map_frame;
+    ts_frame_child.header.frame_id = output_frame;
     ts_frame_child.child_frame_id = config_.body_frame;
     ts_frame_child.header.stamp = toStamp(ts);
-    convert(nav_state.pose(), ts_frame_child.transform);
+    convert(output_pose, ts_frame_child.transform);
     pub_transform_stamped_->publish(ts_frame_child);
   }
 }
@@ -945,16 +971,8 @@ void Manager::publishResults()
   publishStateEstimate(state_.navState(), state_.ts());
 
   // Broadcast the nav to map transform
-  const V3D configured_gravity = imu_manager_->config().preintegration.gravity;
-  gtsam::Pose3 T_N_W;
-  if (configured_gravity.squaredNorm() > 0.0) {
-    const V3D n_g_direction = configured_gravity.normalized();
-    const V3D w_g_direction = state_.gravity().unitVector();
-    // n_g = T_N_W * w_g
-    T_N_W = gtsam::Pose3(
-      gtsam::Rot3(Eigen::Quaterniond().setFromTwoVectors(w_g_direction, n_g_direction)),
-      V3D::Zero());
-  }
+  const gtsam::Pose3 T_N_W(
+    levellingRotation(state_.gravity(), imu_manager_->config().preintegration.gravity), V3D::Zero());
   broadcastTransform(
     tf2_static_broadcaster_, T_N_W, config_.navigation_frame, config_.map_frame, 0.0);
 
@@ -984,6 +1002,20 @@ void Manager::publishResults()
   }
 
   pub_optimized_path_->publish(opt_path);
+}
+
+void Manager::publishImuBiasInnovation(const gtsam::imuBias::ConstantBias & predicted_bias)
+{
+  if (!pub_imu_bias_innovation_) return;
+
+  mimosa_msgs::msg::ImuBiasInnovation msg;
+  msg.header.stamp = toStamp(state_.ts());
+  msg.header.frame_id = config_.body_frame;
+  msg.state_index = state_.key();
+  convert(
+    V3D(state_.imuBias().accelerometer() - predicted_bias.accelerometer()), msg.accelerometer);
+  convert(V3D(state_.imuBias().gyroscope() - predicted_bias.gyroscope()), msg.gyroscope);
+  pub_imu_bias_innovation_->publish(msg);
 }
 
 void declare_config(SmootherConfig & config)

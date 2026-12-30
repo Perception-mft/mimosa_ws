@@ -88,8 +88,7 @@ Mimosa publishes the sensor state supplied to the factor graph before GTSAM opti
 
 Both topics use `mimosa_msgs/msg/FactorGraphState`. The message contains the shared graph-state
 index, pose, velocity, accelerometer bias, gyroscope bias, full gravity vector in m/s², and the
-source-calculated `pose_delta` from the previous graph pose. The report composes these deltas to
-show cumulative IMU and LiDAR motion without deriving increments from later state samples. Use
+source-calculated `pose_delta` from the previous graph pose. Use
 `/mimosa_node/graph/odometry` for the optimized output state.
 
 Generate an interactive comparison report from a ROS 2 bag containing these topics:
@@ -103,36 +102,20 @@ When `--output` is omitted, the report is written to `mimosa_report.html` inside
 directory. The M113 profile configuration is also copied into the report directory as `m113.yaml`
 so the parameters used for the run can be kept with the report.
 
-The report reads raw IMU measurements from `/sensing/imu/imu_raw` (`sensor_msgs/msg/Imu`) and GPS
-ground truth from `/sensing/gnss/nav_sat_fix`. It plots raw three-axis linear acceleration and
-angular velocity in dedicated figures. It also integrates angular velocity and acceleration into
-orientation and position traces for the comparison graphs. The orientation supplied in the IMU
-message is plotted as a separate roll, pitch, and yaw trace but is not used by the integration.
-The integration assumes that the first second is stationary to estimate gyroscope bias and
-stationary specific force. Position and orientation start at the first optimized Mimosa output
-pose, falling back to the first AWSIM ground-truth pose when Mimosa output is unavailable; velocity
-starts at zero. GPS fixes are converted to a local WGS84 ENU frame. The
-report contains one figure for each position axis (`x`, `y`, and `z`) with the
-IMU, LiDAR, optimized Mimosa output (`/mimosa_node/graph/odometry`), and GPS traces plus their
-corresponding GPS errors. It also contains one figure for roll, pitch, and yaw with the IMU, LiDAR,
-and optimized output traces plus their differences against IMU, and an aligned 3D trajectory.
-`NavSatFix` has no orientation, so GPS cannot be included in the orientation figures.
-The existing position and orientation figures also include traces built by cumulatively composing
-the `pose_delta` values published by the IMU and LiDAR paths, including their difference in each
-error subplot and each cumsum's error against AWSIM ground truth. Each cumulative orientation is
-anchored to that source's first recorded orientation. Mimosa output and cumulative-state positions
-are linearly interpolated and their orientations are quaternion-SLERPed to each AWSIM ground-truth
-timestamp before these errors are calculated.
+The report has the same layout as the IMU and LiDAR bag reports (`report_style.py`) and these sections:
 
-By default the script estimates an SE(3) transform from the Mimosa map frame to the GPS ENU frame
-without changing trajectory scale, and applies that same transform to the IMU, LiDAR, and optimized
-Mimosa states.
-Use `--gps-alignment translation` when the frames already have the same axes, or
-`--gps-alignment none` when they are already coincident. Use `--gps-max-time-difference` to control
+- **Position** and **Orientation**: the optimized output (`/mimosa_node/graph/odometry`) next to the
+  AWSIM ground truth, and their difference inside the ±3σ band of the covariance that Mimosa
+  publishes. GPS can be enabled from the legend of the position plots.
+- **Sensor Updates**: when each sensor was connected, and its updates per second.
+- **3D Trajectory**.
+
+GPS fixes are converted to a local WGS84 ENU frame. By default no alignment to GPS is applied.
+Use `--gps-alignment se3` to estimate a rotation and translation from the Mimosa map frame to it,
+or `--gps-alignment translation` when the frames already have the same axes. Use `--gps-max-time-difference` to control
 GPS timestamp matching, `--gps-topic` to override the GPS topic, `--odometry-topic` to override the
 optimized output topic, `--raw-imu-topic` to override the raw IMU input topic,
-`--max-time-difference` to control IMU/LiDAR matching and the maximum distance from an AWSIM
-timestamp to the nearest interpolated-source endpoint, and
+`--max-time-difference` to control the matching of Mimosa samples to the ground truth, and
 `--plotlyjs cdn` to create a smaller report that loads Plotly from the internet.
 
 The report generator is a standalone Python script and does not use ROS Python libraries or require

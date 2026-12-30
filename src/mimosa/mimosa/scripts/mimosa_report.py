@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import html
-import json
 import math
 import shutil
 import sqlite3
@@ -18,6 +16,9 @@ from typing import Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 
+import report_style as style
+from report_style import Chip, Plot, Section
+
 EXPECTED_TYPE = "mimosa_msgs/msg/FactorGraphState"
 IMU_TYPE = "sensor_msgs/msg/Imu"
 GPS_TYPE = "sensor_msgs/msg/NavSatFix"
@@ -27,7 +28,6 @@ DEFAULT_RAW_IMU_TOPIC = "/sensing/imu/imu_error"
 DEFAULT_LIDAR_TOPIC = "/debug/lidar/state"
 DEFAULT_GPS_TOPIC = "/awsim/sensing/gnss/nav_sat_fix"
 DEFAULT_ODOMETRY_TOPIC = "/mimosa_node/graph/odometry"
-REPORT_FONT = 'system-ui, -apple-system, "Segoe UI", Roboto, sans-serif'
 DEFAULT_AWSIM_TOPIC = "/awsim/gt/odometry"
 MODE_TYPE = "uas_msgs/msg/Mode"
 STATUS_TYPE = "uas_msgs/msg/SystemStatus"
@@ -38,13 +38,11 @@ MODE_NAMES = {0: "INITIALIZATION", 1: "NAVIGATION", 2: "PATH_PLANNING"}
 MODE_COLORS = {0: "#f2c94c", 1: "#56b4e9", 2: "#cc79a7"}
 # SensorTypeEnum index -> (name, plot color); -1 marks samples with no status yet.
 SENSOR_NAMES = ("IMU", "LiDAR", "Radar")
-SENSOR_COLORS = {0: "#1f77b4", 1: "#ff7f0e", 2: "#2ca02c", -1: "#9e9e9e"}
-PLOT_MARKER_SIZE = 3
-PLOT_LINE_WIDTH = 0.5
+SENSOR_COLORS = {0: style.BLUE, 1: style.ORANGE, 2: style.VIOLET, -1: style.MUTED}
+AXES = ("x", "y", "z")
+ANGLES = ("roll", "pitch", "yaw")
 
 go = None
-pio = None
-make_subplots = None
 
 
 def git_revision() -> Tuple[str, str]:
@@ -99,19 +97,15 @@ def git_revision() -> Tuple[str, str]:
 
 
 def load_plotly() -> None:
-    global go, pio, make_subplots
+    global go
     try:
         import plotly.graph_objects as plotly_go
-        import plotly.io as plotly_io
-        from plotly.subplots import make_subplots as plotly_make_subplots
     except ImportError as exc:
         raise SystemExit(
             "Plotly is required. Install the package dependency with rosdep or run "
             "'sudo apt install python3-plotly'."
         ) from exc
     go = plotly_go
-    pio = plotly_io
-    make_subplots = plotly_make_subplots
 
 
 @dataclass
@@ -318,7 +312,7 @@ def parse_args() -> argparse.Namespace:
         "--raw-imu-topic",
         default=None,
         help=(
-            "sensor_msgs/msg/Imu input topic plotted in the report "
+            "sensor_msgs/msg/Imu input topic, used for the time span of the report "
             "(default: imu.topic from the profile's hardware_params.yaml)"
         ),
     )
@@ -1016,31 +1010,6 @@ def zero_at_first_position(positions: np.ndarray) -> np.ndarray:
     return positions - positions[0]
 
 
-def add_sample_markers(figure: go.Figure) -> None:
-    """Display every data series with sample markers and a thin solid line."""
-    figure.update_traces(
-        mode="lines+markers",
-        marker={"size": PLOT_MARKER_SIZE},
-        line={"width": PLOT_LINE_WIDTH, "dash": "solid"},
-    )
-    figure.update_yaxes(exponentformat="power")
-
-
-def output_marker_kwargs(
-    output_sources: Optional[np.ndarray],
-) -> dict:
-    """Per-sample marker colors/hover text for the Mimosa output trace."""
-    if output_sources is None or len(output_sources) == 0:
-        return {}
-    return {
-        "marker": {"color": [SENSOR_COLORS[int(value)] for value in output_sources]},
-        "customdata": [
-            SENSOR_NAMES[int(value)] if value >= 0 else "unknown" for value in output_sources
-        ],
-        "hovertemplate": "%{y:.4g} (update: %{customdata})<extra>%{fullData.name}</extra>",
-    }
-
-
 def pose_sigmas(series: PoseSeries, rotation: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
     """1-sigma of position [m] (axes rotated by `rotation`) and of roll/pitch/yaw [deg].
 
@@ -1070,368 +1039,185 @@ def pose_sigmas(series: PoseSeries, rotation: np.ndarray) -> Tuple[np.ndarray, n
     return position, orientation
 
 
-def gps_component_figure(
-    component: int,
-    raw_imu_time: np.ndarray,
-    raw_imu_position: np.ndarray,
-    imu_time: np.ndarray,
-    imu_position: np.ndarray,
-    imu_cumulative_position: np.ndarray,
-    lidar_time: np.ndarray,
-    lidar_position: np.ndarray,
-    lidar_cumulative_position: np.ndarray,
-    output_time: np.ndarray,
-    output_position: np.ndarray,
-    gps_time: np.ndarray,
-    gps_position: np.ndarray,
-    awsim_time: np.ndarray,
-    awsim_position: np.ndarray,
-    imu_error_time: np.ndarray,
-    imu_error: np.ndarray,
-    lidar_error_time: np.ndarray,
-    lidar_error: np.ndarray,
-    output_error_time: np.ndarray,
-    output_error: np.ndarray,
-    output_gt_error_time: np.ndarray,
-    output_gt_error: np.ndarray,
-    cumulative_error_time: np.ndarray,
-    cumulative_error: np.ndarray,
-    imu_cumulative_gt_error_time: np.ndarray,
-    imu_cumulative_gt_error: np.ndarray,
-    lidar_cumulative_gt_error_time: np.ndarray,
-    lidar_cumulative_gt_error: np.ndarray,
-    output_sources: Optional[np.ndarray] = None,
-    output_error_sources: Optional[np.ndarray] = None,
-    output_gt_error_sources: Optional[np.ndarray] = None,
-    mode_spans: Optional[List[Tuple[float, float, int]]] = None,
-) -> go.Figure:
-    axis = ("x", "y", "z")[component]
-    figure = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        row_heights=[0.68, 0.32],
-        vertical_spacing=0.1,
-        subplot_titles=(f"Position {axis}", f"Position {axis} errors"),
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=gps_time,
-            y=gps_position[:, component],
-            name="GPS",
-            mode="lines+markers",
-            marker={"size": 5},
-            visible="legendonly",
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=awsim_time,
-            y=awsim_position[:, component],
-            name="AWSIM ground truth",
-            mode="lines",
-            line={"width": 3, "dash": "dot"},
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=output_time,
-            y=output_position[:, component],
-            name="Mimosa output",
-            mode="lines",
-            line={"width": 3},
-            **output_marker_kwargs(output_sources),
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=output_error_time,
-            y=output_error[:, component],
-            name="GPS - Mimosa output",
-            mode="lines",
-            line={"width": 3},
-            visible="legendonly",
-            **output_marker_kwargs(output_error_sources),
-        ),
-        row=2,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=output_gt_error_time,
-            y=output_gt_error[:, component],
-            name="AWSIM GT - Mimosa output",
-            mode="lines",
-            line={"width": 3},
-            **output_marker_kwargs(output_gt_error_sources),
-        ),
-        row=2,
-        col=1,
-    )
-    figure.update_yaxes(title_text=f"Relative {axis} [m]", row=1, col=1)
-    figure.update_yaxes(title_text="Error [m]", row=2, col=1, zeroline=True)
-    figure.update_xaxes(title_text="Time from first sample [s]", row=2, col=1)
-    figure.update_traces(legend="legend", row=1, col=1)
-    figure.update_traces(legend="legend2", row=2, col=1)
-    figure.update_layout(
-        title=f"Position {axis}: Mimosa output and AWSIM ground truth",
-        height=700,
-        hovermode="x unified",
-        template="plotly_white",
-        legend={
-            "title": {"text": "Position"},
-            "x": 1.02,
-            "xanchor": "left",
-            "y": 1.0,
-            "yanchor": "top",
-        },
-        legend2={
-            "title": {"text": "Position errors"},
-            "x": 1.02,
-            "xanchor": "left",
-            "y": figure.layout.yaxis2.domain[1],
-            "yanchor": "top",
-        },
-    )
-    add_update_source_legend(figure, output_sources)
-    add_mode_background(figure, mode_spans)
-    add_sample_markers(figure)
-    return figure
-
-
-def orientation_component_figure(
-    component: int,
-    raw_imu_time: np.ndarray,
-    raw_imu_integrated_orientation: np.ndarray,
-    raw_imu_message_orientation: np.ndarray,
-    imu_time: np.ndarray,
-    imu_orientation: np.ndarray,
-    imu_cumulative_orientation: np.ndarray,
-    lidar_time: np.ndarray,
-    lidar_orientation: np.ndarray,
-    lidar_cumulative_orientation: np.ndarray,
-    output_time: np.ndarray,
-    output_orientation: np.ndarray,
-    awsim_time: np.ndarray,
-    awsim_orientation: np.ndarray,
-    lidar_error_time: np.ndarray,
-    lidar_orientation_error: np.ndarray,
-    output_error_time: np.ndarray,
-    output_orientation_error: np.ndarray,
-    output_gt_error_time: np.ndarray,
-    output_gt_orientation_error: np.ndarray,
-    cumulative_error_time: np.ndarray,
-    cumulative_orientation_error: np.ndarray,
-    imu_cumulative_gt_error_time: np.ndarray,
-    imu_cumulative_gt_orientation_error: np.ndarray,
-    lidar_cumulative_gt_error_time: np.ndarray,
-    lidar_cumulative_gt_orientation_error: np.ndarray,
-    output_sources: Optional[np.ndarray] = None,
-    output_error_sources: Optional[np.ndarray] = None,
-    output_gt_error_sources: Optional[np.ndarray] = None,
-    mode_spans: Optional[List[Tuple[float, float, int]]] = None,
-) -> go.Figure:
-    angle = ("Roll", "Pitch", "Yaw")[component]
-    figure = make_subplots(
-        rows=2,
-        cols=1,
-        shared_xaxes=True,
-        row_heights=[0.68, 0.32],
-        vertical_spacing=0.1,
-        subplot_titles=(angle, f"{angle} differences"),
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=output_time,
-            y=output_orientation[:, component],
-            name="Mimosa output",
-            mode="lines",
-            line={"width": 3},
-            **output_marker_kwargs(output_sources),
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=awsim_time,
-            y=awsim_orientation[:, component],
-            name="AWSIM ground truth",
-            mode="lines",
-            line={"width": 3, "dash": "dot"},
-        ),
-        row=1,
-        col=1,
-    )
-    figure.add_trace(
-        go.Scattergl(
-            x=output_gt_error_time,
-            y=output_gt_orientation_error[:, component],
-            name="AWSIM GT - Mimosa output",
-            mode="lines",
-            line={"width": 3},
-            **output_marker_kwargs(output_gt_error_sources),
-        ),
-        row=2,
-        col=1,
-    )
-    figure.update_yaxes(title_text="Angle [deg]", row=1, col=1)
-    figure.update_yaxes(title_text="Difference [deg]", row=2, col=1, zeroline=True)
-    figure.update_xaxes(title_text="Time from first sample [s]", row=2, col=1)
-    figure.update_traces(legend="legend", row=1, col=1)
-    figure.update_traces(legend="legend2", row=2, col=1)
-    figure.update_layout(
-        title=f"Orientation {angle.lower()}: Mimosa output and AWSIM ground truth",
-        height=700,
-        hovermode="x unified",
-        template="plotly_white",
-        legend={
-            "title": {"text": "Orientation"},
-            "x": 1.02,
-            "xanchor": "left",
-            "y": 1.0,
-            "yanchor": "top",
-        },
-        legend2={
-            "title": {"text": "Orientation differences"},
-            "x": 1.02,
-            "xanchor": "left",
-            "y": figure.layout.yaxis2.domain[1],
-            "yanchor": "top",
-        },
-    )
-    add_update_source_legend(figure, output_sources)
-    add_mode_background(figure, mode_spans)
-    add_sample_markers(figure)
-    return figure
-
-
-def imu_measurement_figure(
+def add_uncertainty(
+    figure: go.Figure,
+    row: int,
+    col: int,
     time: np.ndarray,
-    values: np.ndarray,
-    title: str,
-    yaxis_title: str,
-) -> go.Figure:
-    figure = go.Figure()
-    for component, axis in enumerate(("x", "y", "z")):
+    sigma: np.ndarray,
+    unit: str,
+    error: np.ndarray,
+    initial: Optional[Tuple[float, float]] = None,
+) -> None:
+    """Band of +-3 sigma and hidden lines of +-1 sigma around zero.
+
+    initial is (time, 1-sigma) of the state before any LiDAR update; the bounds start from it,
+    but the default range leaves it out because it would flatten the error.
+    """
+
+    def add_bound(x, y, name, legend, **kwargs):
         figure.add_trace(
-            go.Scattergl(
-                x=time,
-                y=values[:, component],
-                name=axis,
-                mode="lines",
-            )
+            go.Scatter(
+                x=x, y=y, name=name, legendgroup=name, showlegend=legend,
+                hovertemplate="%{y:.4g}", **{"mode": "lines", **kwargs},
+            ),
+            row=row,
+            col=col,
         )
-    figure.update_layout(
-        title=title,
-        height=500,
-        hovermode="x unified",
-        template="plotly_white",
-        legend={"title": {"text": "Axis"}, "orientation": "h"},
-        xaxis_title="Time from first sample [s]",
-        yaxis_title=yaxis_title,
-    )
-    add_sample_markers(figure)
-    return figure
 
-
-def sensor_connection_figure(status_time: np.ndarray, sensor_connected: np.ndarray) -> go.Figure:
-    figure = go.Figure()
-    for index, name in enumerate(SENSOR_NAMES):
-        color = SENSOR_COLORS[index]
-        figure.add_trace(
-            go.Scattergl(
-                x=status_time,
-                y=sensor_connected[:, index].astype(int),
-                name=name,
-                line={"color": color, "shape": "hv"},
-                marker={"color": color},
-            )
+    line = {"color": style.BLUE, "width": 1}
+    for sign, fill in ((-1, None), (1, "tonexty")):
+        add_bound(
+            time, sign * 3.0 * sigma, "uncertainty ±3σ", row == 1 and sign > 0, fill=fill,
+            fillcolor="rgba(37,125,224,0.25)", line=line,
         )
-    figure.update_layout(
-        title="Sensor connection (/mast/navigation/status)",
-        height=400,
-        hovermode="x unified",
-        template="plotly_white",
-        legend={"orientation": "h"},
-        xaxis_title="Status time from first sample [s]",
-        yaxis={
-            "tickvals": [0, 1],
-            "ticktext": ["DISCONNECTED", "CONNECTED"],
-            "range": [-0.2, 1.2],
-        },
-    )
-    add_sample_markers(figure)
-    return figure
-
-
-def add_update_source_legend(figure: go.Figure, output_sources: Optional[np.ndarray]) -> None:
-    """Legend entries explaining the per-sample marker colors of the Mimosa traces."""
-    if output_sources is None or len(output_sources) == 0:
+    for sign in (-1, 1):
+        add_bound(
+            time, sign * sigma, "±1σ", row == 1 and sign > 0, visible="legendonly",
+            line={**line, "dash": "dash"},
+        )
+    if initial is None:
         return
-    present = {int(value) for value in output_sources}
-    for index, name in enumerate(SENSOR_NAMES):
-        figure.add_trace(
-            go.Scatter(
-                x=[None],
-                y=[None],
-                mode="markers",
-                marker={"color": SENSOR_COLORS[index], "size": 8},
-                name=f"{name} update",
-                legendgroup="update_source",
-                legendgrouptitle={"text": "Sample color = update source"},
-            ),
-            row=1,
-            col=1,
+    initial_time, initial_sigma = initial
+    limit = 1.1 * np.nanmax(np.concatenate((np.abs(error), 3.0 * sigma)))
+    figure.update_yaxes(range=[-limit, limit], row=row, col=col)
+    for sign in (-1, 1):
+        add_bound(
+            [initial_time, time[0]], sign * 3.0 * np.array([initial_sigma, sigma[0]]),
+            "initial state ±3σ", False, mode="lines+markers",
+            line={"color": style.MUTED, "width": 1, "dash": "dot"},
+            marker={"symbol": "diamond", "size": [9, 0]},
         )
-    if -1 in present:
-        figure.add_trace(
-            go.Scatter(
-                x=[None],
-                y=[None],
-                mode="markers",
-                marker={"color": SENSOR_COLORS[-1], "size": 8},
-                name="Unknown",
-                legendgroup="update_source",
-            ),
-            row=1,
-            col=1,
-        )
-
-
-def update_source_figure(output_time: np.ndarray, output_sources: np.ndarray) -> go.Figure:
-    """Which sensor produced each Mimosa output sample (one y level per sensor)."""
-    figure = go.Figure()
-    for index, name in enumerate(SENSOR_NAMES):
-        selected = output_sources == index
-        figure.add_trace(
-            go.Scattergl(
-                x=output_time[selected],
-                y=np.full(int(selected.sum()), index),
-                name=f"{name} ({int(selected.sum())})",
-                mode="markers",
-                marker={"color": SENSOR_COLORS[index], "size": 5},
-            )
-        )
-    figure.update_layout(
-        title="Sensor behind each Mimosa output sample",
-        height=400,
-        hovermode="closest",
-        template="plotly_white",
-        legend={"orientation": "h"},
-        xaxis_title="Time from first sample [s]",
-        yaxis={
-            "tickvals": list(range(len(SENSOR_NAMES))),
-            "ticktext": list(SENSOR_NAMES),
-            "range": [-0.5, len(SENSOR_NAMES) - 0.5],
-        },
+    figure.add_annotation(
+        x=0.01, xref="x domain", xanchor="left", y=0.98, yref="y domain", yanchor="top",
+        text=f"initial state: 3σ = ±{3.0 * initial_sigma:.3g} {unit}", showarrow=False,
+        font={"size": 11, "color": style.MUTED}, bgcolor="rgba(255,255,255,0.85)",
+        row=row, col=col,
     )
+
+
+def pose_figure(
+    what: str,
+    labels: Sequence[str],
+    unit: str,
+    output: Tuple[np.ndarray, np.ndarray],
+    truth: Tuple[np.ndarray, np.ndarray],
+    error: Tuple[np.ndarray, np.ndarray],
+    sigma: Tuple[np.ndarray, np.ndarray],
+    initial_sigma: Optional[Tuple[float, np.ndarray]] = None,
+    gps: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    gps_error: Optional[Tuple[np.ndarray, np.ndarray]] = None,
+    mode_spans: Optional[List[Tuple[float, float, int]]] = None,
+) -> go.Figure:
+    """One row per component. Left: ground truth, Mimosa and GPS. Right: error and uncertainty.
+
+    Every series is (time, values); sigma holds the 1-sigma that Mimosa claims.
+    """
+    titles = [title for label in labels for title in (f"{what} {label}", f"{what} {label} error")]
+    figure = style.panels(3, 2, titles, panel_height=230)
+    for row, label in enumerate(labels, start=1):
+        style.zero_line(figure, row, 2)
+        if len(sigma[0]):
+            add_uncertainty(
+                figure, row, 2, sigma[0], sigma[1][:, row - 1], unit, error[1][:, row - 1],
+                None if initial_sigma is None else (initial_sigma[0], initial_sigma[1][row - 1]),
+            )
+        for series, name, col, color, size in (
+            (truth, "ground truth", 1, style.INK, 3),
+            (output, "MIMOSA output", 1, style.BLUE, 3),
+            (error, "error", 2, style.ORANGE, 3),
+            (gps, "GPS", 1, style.VIOLET, 4),
+            (gps_error, "GPS", 2, style.VIOLET, 4),
+        ):
+            if series is None or not len(series[0]):
+                continue
+            # The panel titles name the error, so it has no legend entry.
+            style.add_points(
+                figure, series[0], series[1][:, row - 1], name, row, col, color, size=size,
+                legend=False if name == "error" else None,
+            )
+            if name == "GPS":
+                figure.data[-1].visible = "legendonly"
+        figure.update_yaxes(title_text=f"{label} [{unit}]", row=row, col=1)
+        figure.update_yaxes(title_text=f"{label} error [{unit}]", row=row, col=2)
+    add_mode_background(figure, mode_spans)
+    return figure
+
+
+def updates_per_second(
+    update_time: np.ndarray, end_time: float
+) -> Tuple[np.ndarray, np.ndarray, float]:
+    """Start of each full second, the updates in it, and their median after the first update."""
+    seconds = np.arange(int(end_time))
+    count = np.histogram(update_time, bins=np.arange(int(end_time) + 1))[0]
+    running = seconds >= update_time[0] if len(update_time) else np.zeros(len(seconds), dtype=bool)
+    return seconds, count, float(np.median(count[running])) if running.any() else 0.0
+
+
+def sensor_figure(
+    status_time: np.ndarray,
+    sensor_connected: np.ndarray,
+    output_time: np.ndarray,
+    output_sources: np.ndarray,
+    sensors: Sequence[int],
+    end_time: float,
+    mode_spans: Optional[List[Tuple[float, float, int]]] = None,
+) -> go.Figure:
+    """When each sensor was connected, and below it the updates of each sensor over time."""
+    updating = [index for index in sensors if (output_sources == index).any()]
+    titles = ["Sensor connection"] + (["Updates per second"] if updating else [])
+    figure = style.panels(len(titles), 1, titles, panel_height=max(130, 55 * len(sensors)))
+
+    def add_bars(row, name, color, **kwargs):
+        figure.add_trace(
+            go.Bar(
+                name=name,
+                legendgroup=name,
+                showlegend=all(trace.name != name for trace in figure.data),
+                marker={"color": color, "line": {"width": 0}},
+                **kwargs,
+            ),
+            row=row,
+            col=1,
+        )
+
+    for index in sensors:
+        spans = mode_segments(status_time, sensor_connected[:, index].astype(int), end_time)
+        for state, name, color in ((1, "connected", style.AQUA), (0, "disconnected", style.LATE)):
+            selected = [(start, end) for start, end, value in spans if value == state]
+            if selected:
+                add_bars(
+                    1, name, color, orientation="h", width=0.5,
+                    y=[SENSOR_NAMES[index]] * len(selected),
+                    base=[start for start, _ in selected],
+                    x=[end - start for start, end in selected],
+                    hovertext=[
+                        f"{SENSOR_NAMES[index]} {name} from {start:.1f} s to {end:.1f} s"
+                        for start, end in selected
+                    ],
+                    hoverinfo="text",
+                )
+    usual_height = 0.7  # of a row, which leaves room for seconds with more updates than usual
+    for level, index in enumerate(updating):
+        seconds, count, usual = updates_per_second(output_time[output_sources == index], end_time)
+        name = SENSOR_NAMES[index]
+        some = count > 0
+        add_bars(
+            2, f"{name} updates", SENSOR_COLORS[index], x=seconds[some] + 0.5,
+            y=np.minimum(usual_height * count[some] / max(usual, 1.0), 0.95), base=level, width=0.9,
+            customdata=count[some],
+            hovertemplate=f"{name}: %{{customdata}} updates in this second<extra></extra>",
+        )
+    if updating:
+        figure.update_yaxes(
+            tickvals=[level + usual_height / 2 for level in range(len(updating))],
+            ticktext=[SENSOR_NAMES[index] for index in updating],
+            range=[-0.1, len(updating)], showgrid=False, row=2, col=1,
+        )
+    # Without an update a second has no bar, so the first panel fixes the time axis for all.
+    figure.update_xaxes(range=[0, end_time])
+    figure.update_layout(barmode="overlay", hovermode="closest")
+    add_mode_background(figure, mode_spans)
     return figure
 
 
@@ -1439,12 +1225,15 @@ def mode_segments(
     mode_time: np.ndarray, mode: np.ndarray, end_time: float
 ) -> List[Tuple[float, float, int]]:
     """(start, end, mode) spans; each mode lasts until the next change (or end_time)."""
-    segments = []
-    for index in range(len(mode_time)):
-        end = mode_time[index + 1] if index + 1 < len(mode_time) else end_time
-        if end > mode_time[index]:
-            segments.append((float(mode_time[index]), float(end), int(mode[index])))
-    return segments
+    if len(mode_time) == 0:
+        return []
+    changes = np.flatnonzero(np.concatenate(([True], np.diff(mode) != 0)))
+    ends = np.append(mode_time[changes[1:]], end_time)
+    return [
+        (float(mode_time[index]), float(end), int(mode[index]))
+        for index, end in zip(changes, ends)
+        if end > mode_time[index]
+    ]
 
 
 def add_mode_background(
@@ -1476,45 +1265,66 @@ def add_mode_background(
                     "color": MODE_COLORS.get(value, "#cccccc"),
                     "opacity": 0.5,
                 },
-                name=MODE_NAMES.get(value, str(value)).replace("_", " ").capitalize(),
-                legendgroup="navigation_mode",
-                legendgrouptitle={"text": "Navigation mode (background shading)"},
+                name=MODE_NAMES.get(value, str(value)).replace("_", " ").lower() + " mode",
             ),
             row=1,
             col=1,
         )
 
 
-def gps_trajectory_figure(
-    raw_imu_position: np.ndarray,
-    imu_position: np.ndarray,
-    lidar_position: np.ndarray,
-    imu_cumulative_position: np.ndarray,
-    lidar_cumulative_position: np.ndarray,
+def trajectory_figure(
     output_position: np.ndarray,
     gps_position: np.ndarray,
     awsim_position: np.ndarray,
 ) -> go.Figure:
     figure = go.Figure()
-    for name, position in (
-        ("Mimosa output", output_position),
-        ("GPS", gps_position),
-        ("AWSIM ground truth", awsim_position),
+    for name, position, color, visible in (
+        ("ground truth", awsim_position, style.INK, True),
+        ("MIMOSA output", output_position, style.BLUE, True),
+        ("GPS", gps_position, style.VIOLET, "legendonly"),
     ):
-        figure.add_trace(
-            go.Scatter3d(
-                x=position[:, 0],
-                y=position[:, 1],
-                z=position[:, 2],
-                name=name,
-                mode="lines",
-                visible=(
-                    True
-                    if name in ("Mimosa output", "AWSIM ground truth")
-                    else "legendonly"
-                ),
+        if len(position):
+            figure.add_trace(
+                go.Scatter3d(
+                    x=position[:, 0],
+                    y=position[:, 1],
+                    z=position[:, 2],
+                    name=name,
+                    mode="lines+markers",
+                    line={"color": color, "width": 1},
+                    marker={"color": color, "size": 2},
+                    visible=visible,
+                )
             )
-        )
+    # Every path starts at the origin, so one start point is enough; the end points differ.
+    paths = [
+        (name, position)
+        for name, position in (("ground truth", awsim_position), ("MIMOSA output", output_position))
+        if len(position)
+    ]
+    for label, points, color, symbol in (
+        ("start", [("all paths", position[0]) for _, position in paths[:1]], style.AQUA, "circle"),
+        ("end", [(name, position[-1]) for name, position in paths], style.LATE, "diamond"),
+    ):
+        if points:
+            figure.add_trace(
+                go.Scatter3d(
+                    x=[point[0] for _, point in points],
+                    y=[point[1] for _, point in points],
+                    z=[point[2] for _, point in points],
+                    name=label,
+                    mode="markers+text",
+                    text=[label] + [""] * (len(points) - 1),  # the end points nearly coincide
+                    textposition="top center",
+                    textfont={"size": 14, "color": color},
+                    marker={"color": color, "size": 7, "symbol": symbol},
+                    customdata=[name for name, _ in points],
+                    hovertemplate=(
+                        f"{label} of %{{customdata}}<br>"
+                        "x %{x:.2f} m, y %{y:.2f} m, z %{z:.2f} m<extra></extra>"
+                    ),
+                )
+            )
     positions = np.vstack((output_position, gps_position, awsim_position))
     positions = positions[np.isfinite(positions).all(axis=1)]
 
@@ -1540,320 +1350,92 @@ def gps_trajectory_figure(
     spans = np.ptp(positions, axis=0) if len(positions) else np.ones(3)
     ratios = np.maximum(spans / max(spans.max(), 1e-9), 0.02) * 2.0
 
-    figure.update_traces(line_width=5)
+    axis = {
+        "gridcolor": style.GRID,
+        "backgroundcolor": "#ffffff",
+        "tickfont": {"size": 11, "color": style.MUTED},
+        "exponentformat": "power",
+    }
     figure.update_layout(
-        title="Aligned 3D trajectories",
-        height=800,
+        height=700,
         template="plotly_white",
+        margin={"l": 0, "r": 0, "t": 40, "b": 0},
+        font={"family": style.FONT, "color": style.INK},
+        legend={
+            "orientation": "h",
+            "x": 0,
+            "xanchor": "left",
+            "y": 1,
+            "yref": "container",
+            "yanchor": "top",
+            "font": {"size": 13, "color": style.INK},
+            "itemsizing": "constant",
+        },
         scene={
-            "xaxis_title": "East [m]",
-            "yaxis": {"title": "North [m]", "exponentformat": "power"},
-            "zaxis": {"title": "Up [m]", "nticks": 3},
+            "xaxis": {"title": "East [m]", **axis},
+            "yaxis": {"title": "North [m]", **axis},
+            "zaxis": {"title": "Up [m]", "nticks": 3, **axis},
             # One metre has the same length on every axis.
             "aspectmode": "manual",
             "aspectratio": dict(zip("xyz", ratios.tolist())),
             "camera": {"eye": eye, "center": {"x": 0.0, "y": 0.0, "z": -0.35}},
         },
     )
-    add_sample_markers(figure)
     return figure
-
-
-def update_residual_figure(
-    title: str,
-    labels: Sequence[str],
-    unit: str,
-    traces: Sequence[Tuple[str, np.ndarray, np.ndarray, str]],
-    mode_spans: Optional[List[Tuple[float, float, int]]] = None,
-    sigma: Optional[Tuple[np.ndarray, np.ndarray]] = None,
-    initial_sigma: Optional[Tuple[float, np.ndarray]] = None,
-) -> go.Figure:
-    """One row per component; each trace is (name, time, values, color).
-
-    sigma is (time, 1-sigma per component), drawn as +/-1 and 3 sigma bounds.
-    initial_sigma is (time, 1-sigma per component) of the state before any LiDAR
-    update; the bounds start from it.
-    """
-    figure = make_subplots(
-        rows=len(labels),
-        cols=1,
-        shared_xaxes=True,
-        vertical_spacing=0.07,
-        subplot_titles=tuple(labels),
-    )
-    for component, label in enumerate(labels):
-        for name, time, values, color in traces:
-            figure.add_trace(
-                go.Scattergl(
-                    x=time,
-                    y=values[:, component],
-                    name=name,
-                    legendgroup=name,
-                    showlegend=component == 0,
-                    marker={"color": color},
-                    line={"color": color},
-                ),
-                row=component + 1,
-                col=1,
-            )
-        figure.update_yaxes(title_text=f"{label} [{unit}]", row=component + 1, col=1)
-    figure.update_xaxes(title_text="Time from first sample [s]", row=len(labels), col=1)
-    figure.update_layout(
-        title=title,
-        height=900,
-        hovermode="x unified",
-        template="plotly_white",
-    )
-    add_mode_background(figure, mode_spans)
-    add_sample_markers(figure)
-    # Added after the common marker styling so that the bounds stay thin dashed lines.
-    if sigma is not None and np.isfinite(sigma[1]).any():
-        # Only 3 sigma is shown initially; 1 sigma is enabled from the legend.
-        levels = ((3, "#d62728", True), (1, "#2ca02c", "legendonly"))
-        for component in range(len(labels)):
-            for level, color, visible in levels:
-                for sign in (1.0, -1.0):
-                    figure.add_trace(
-                        go.Scattergl(
-                            x=sigma[0],
-                            y=sign * level * sigma[1][:, component],
-                            name=f"Mimosa \u00b1{level}\u03c3",
-                            legendgroup=f"sigma{level}",
-                            showlegend=component == 0 and sign > 0.0,
-                            visible=visible,
-                            mode="lines",
-                            line={"width": 1, "dash": "dash", "color": color},
-                        ),
-                        row=component + 1,
-                        col=1,
-                    )
-        if initial_sigma is not None:
-            add_initial_sigma(figure, labels, unit, traces, sigma, initial_sigma)
-    return figure
-
-
-def add_initial_sigma(
-    figure: go.Figure,
-    labels: Sequence[str],
-    unit: str,
-    traces: Sequence[Tuple[str, np.ndarray, np.ndarray, str]],
-    sigma: Tuple[np.ndarray, np.ndarray],
-    initial_sigma: Tuple[float, np.ndarray],
-) -> None:
-    """Start the bounds at the prior without letting it flatten the errors."""
-    time, initial = initial_sigma
-    for component in range(len(labels)):
-        row = component + 1
-        # The default range covers the data after the prior; Autoscale shows the prior.
-        values = [np.abs(trace[2][:, component]) for trace in traces]
-        values.append(3.0 * sigma[1][:, component])
-        limit = 1.1 * np.nanmax(np.concatenate(values))
-        figure.update_yaxes(range=[-limit, limit], row=row, col=1)
-        for sign in (1.0, -1.0):
-            figure.add_trace(
-                go.Scattergl(
-                    x=[time, sigma[0][0]],
-                    y=sign * 3.0 * np.array([initial[component], sigma[1][0, component]]),
-                    name="Initial state \u00b13\u03c3",
-                    legendgroup="initial",
-                    showlegend=component == 0 and sign > 0.0,
-                    mode="lines+markers",
-                    line={"width": 1, "dash": "dot", "color": "#d62728"},
-                    marker={"symbol": "diamond", "size": [9, 0]},
-                ),
-                row=row,
-                col=1,
-            )
-        figure.add_annotation(
-            x=0.01,
-            xref="x domain",
-            y=0.98,
-            yref="y domain",
-            text=(
-                f"Initial state: \u03c3 = {initial[component]:.3g} {unit}, "
-                f"3\u03c3 = \u00b1{3.0 * initial[component]:.3g} {unit}"
-            ),
-            showarrow=False,
-            xanchor="left",
-            yanchor="top",
-            row=row,
-            col=1,
-        )
 
 
 def wrapped_angle_difference_deg(first: np.ndarray, second: np.ndarray) -> np.ndarray:
     return (first - second + 180.0) % 360.0 - 180.0
 
 
-def quaternion_multiply(first: np.ndarray, second: np.ndarray) -> np.ndarray:
-    """Compose two quaternions stored in ROS x, y, z, w order."""
-    x1, y1, z1, w1 = first
-    x2, y2, z2, w2 = second
-    return np.asarray(
-        [
-            w1 * x2 + x1 * w2 + y1 * z2 - z1 * y2,
-            w1 * y2 - x1 * z2 + y1 * w2 + z1 * x2,
-            w1 * z2 + x1 * y2 - y1 * x2 + z1 * w2,
-            w1 * w2 - x1 * x2 - y1 * y2 - z1 * z2,
-        ]
-    )
-
-
-def rotate_vector(quaternion: np.ndarray, vector: np.ndarray) -> np.ndarray:
-    vector_quaternion = np.asarray([vector[0], vector[1], vector[2], 0.0])
-    conjugate = np.asarray(
-        [-quaternion[0], -quaternion[1], -quaternion[2], quaternion[3]]
-    )
-    return quaternion_multiply(
-        quaternion_multiply(quaternion, vector_quaternion), conjugate
-    )[0:3]
-
-
-def integrate_imu_measurements(
-    series: ImuSeries,
-    initial_position: np.ndarray,
-    initial_quaternion: np.ndarray,
-    initialization_duration: float = 1.0,
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Integrate gyro and accelerometer samples into position and orientation.
-
-    The initial interval is assumed stationary, matching Mimosa's IMU
-    initialization: its mean angular velocity is treated as gyro bias and its
-    mean world-frame specific force is removed as gravity plus accelerometer
-    bias. Position and orientation are anchored by the supplied initial pose;
-    velocity starts at zero. The sensor_msgs/Imu.orientation field is never
-    used by the integration.
-    """
-    if len(series) == 0:
-        return np.empty((0, 3)), np.empty((0, 3))
-
-    quaternion = np.asarray(initial_quaternion, dtype=float)
-    quaternion_norm = np.linalg.norm(quaternion)
-    if not np.isfinite(quaternion).all() or quaternion_norm <= 1.0e-12:
-        quaternion = np.asarray([0.0, 0.0, 0.0, 1.0])
-    else:
-        quaternion = quaternion / quaternion_norm
-
-    initialization_mask = series.time <= series.time[0] + initialization_duration
-    if not np.any(initialization_mask):
-        initialization_mask[0] = True
-    gyro_bias = np.mean(series.angular_velocity[initialization_mask], axis=0)
-
-    quaternions = np.empty((len(series), 4))
-    quaternions[0] = quaternion
-    for index in range(1, len(series)):
-        dt = series.time[index] - series.time[index - 1]
-        if not np.isfinite(dt) or dt <= 0.0:
-            quaternions[index] = quaternion
-            continue
-        angular_velocity = 0.5 * (
-            series.angular_velocity[index - 1] + series.angular_velocity[index]
-        ) - gyro_bias
-
-        angle = np.linalg.norm(angular_velocity) * dt
-        if angle > 0.0 and np.isfinite(angle):
-            axis = angular_velocity / np.linalg.norm(angular_velocity)
-            delta_quaternion = np.concatenate(
-                (axis * math.sin(0.5 * angle), [math.cos(0.5 * angle)])
-            )
-            quaternion = quaternion_multiply(quaternion, delta_quaternion)
-            quaternion = quaternion / np.linalg.norm(quaternion)
-        quaternions[index] = quaternion
-
-    world_specific_force = np.asarray(
-        [
-            rotate_vector(quaternion, acceleration)
-            for quaternion, acceleration in zip(
-                quaternions, series.linear_acceleration
-            )
-        ]
-    )
-    stationary_specific_force = np.mean(
-        world_specific_force[initialization_mask], axis=0
-    )
-    world_acceleration = world_specific_force - stationary_specific_force
-
-    position = np.asarray(initial_position, dtype=float)
-    if position.shape != (3,) or not np.isfinite(position).all():
-        position = np.zeros(3)
-    positions = np.empty((len(series), 3))
-    positions[0] = position
-    velocity = np.zeros(3)
-    for index in range(1, len(series)):
-        dt = series.time[index] - series.time[index - 1]
-        if not np.isfinite(dt) or dt <= 0.0:
-            positions[index] = positions[index - 1]
-            continue
-        acceleration = 0.5 * (
-            world_acceleration[index - 1] + world_acceleration[index]
-        )
-        positions[index] = positions[index - 1] + velocity * dt + 0.5 * acceleration * dt**2
-        velocity = velocity + acceleration * dt
-
-    rpy = np.asarray([quaternion_to_rpy_deg(value) for value in quaternions])
-    rpy = np.rad2deg(np.unwrap(np.deg2rad(rpy), axis=0))
-    return positions, rpy
-
-
-def accumulate_pose_deltas(series: StateSeries) -> Tuple[np.ndarray, np.ndarray]:
-    """Compose body-frame deltas, anchored to the first recorded orientation."""
-    if len(series) == 0:
-        return np.empty((0, 3)), np.empty((0, 3))
-    positions = np.empty((len(series), 3))
-    quaternions = np.empty((len(series), 4))
-    position = np.zeros(3)
-    first_delta_quaternion = series.delta_quaternion[0]
-    first_delta_norm = np.linalg.norm(first_delta_quaternion)
-    if first_delta_norm == 0.0:
-        first_delta_quaternion = np.asarray([0.0, 0.0, 0.0, 1.0])
-    else:
-        first_delta_quaternion = first_delta_quaternion / first_delta_norm
-    first_orientation = series.quaternion[0]
-    first_orientation = first_orientation / np.linalg.norm(first_orientation)
-    first_delta_inverse = np.asarray(
-        [
-            -first_delta_quaternion[0],
-            -first_delta_quaternion[1],
-            -first_delta_quaternion[2],
-            first_delta_quaternion[3],
-        ]
-    )
-    # q_current = q_previous * q_delta. Recover q_previous so composing the
-    # first delta produces exactly the first absolute orientation in the bag.
-    quaternion = quaternion_multiply(first_orientation, first_delta_inverse)
-    for index, (delta_position, delta_quaternion) in enumerate(
-        zip(series.delta_position, series.delta_quaternion)
-    ):
-        delta_norm = np.linalg.norm(delta_quaternion)
-        if delta_norm == 0.0:
-            delta_quaternion = np.asarray([0.0, 0.0, 0.0, 1.0])
-        else:
-            delta_quaternion = delta_quaternion / delta_norm
-        position = position + rotate_vector(quaternion, delta_position)
-        quaternion = quaternion_multiply(quaternion, delta_quaternion)
-        quaternion = quaternion / np.linalg.norm(quaternion)
-        positions[index] = position
-        quaternions[index] = quaternion
-    rpy = np.asarray([quaternion_to_rpy_deg(value) for value in quaternions])
-    rpy = np.rad2deg(np.unwrap(np.deg2rad(rpy), axis=0))
-    return positions, rpy
-
-
-def summary_html(bag_path: Path, git_branch: str, git_commit: str) -> str:
-    rows = [
-        ("Bag", str(bag_path)),
-        ("Git branch", git_branch),
-        ("Git commit", git_commit),
+def error_chips(
+    time: np.ndarray, error: np.ndarray, sigma: Tuple[np.ndarray, np.ndarray], unit: str
+) -> List[Chip]:
+    """Typical, largest and final size of an error vector, and its share inside +-3 sigma."""
+    size = np.linalg.norm(error, axis=1)
+    size = size[np.isfinite(size)]
+    if not len(size):
+        return []
+    chips = [
+        Chip("typical error", f"{np.median(size):.3g} {unit}"),
+        Chip("largest error", f"{size.max():.3g} {unit}"),
+        Chip("error at the end", f"{size[-1]:.3g} {unit}"),
     ]
-    return "<table>" + "".join(
-        f"<tr><th>{html.escape(label)}</th><td>{html.escape(value)}</td></tr>"
-        for label, value in rows
-    ) + "</table>"
+    sigma_time, sigma_values = sigma
+    if len(sigma_time):
+        covered = (time >= sigma_time[0]) & (time <= sigma_time[-1])
+        if covered.any():
+            bound = np.column_stack(
+                [np.interp(time[covered], sigma_time, values) for values in sigma_values.T]
+            )
+            inside = (np.abs(error[covered]) <= 3.0 * bound).mean()
+            chips.append(Chip("error within ±3σ", f"{100 * inside:.0f} %"))
+    return chips
+
+
+def sensor_chips(
+    output_time: np.ndarray, output_sources: np.ndarray, sensors: Sequence[int], end_time: float
+) -> List[Chip]:
+    """Usual update rate and longest pause of every sensor that updated the output."""
+    chips = []
+    for index in sensors:
+        update_time = output_time[output_sources == index]
+        if len(update_time) < 2:
+            continue
+        name = SENSOR_NAMES[index]
+        usual = updates_per_second(update_time, end_time)[2]
+        if usual > 0:
+            chips.append(Chip(f"usual {name} updates", f"{usual:.0f} per s"))
+        pause = np.diff(update_time).max()
+        pause_text = f"{pause:.1f} s" if pause >= 1.0 else f"{pause * 1e3:.0f} ms"
+        chips.append(Chip(f"longest time without {name} update", pause_text))
+    return chips
 
 
 def write_report(
     output: Path,
     bag_path: Path,
+    topics: Dict[str, str],
     imu: StateSeries,
     raw_imu: ImuSeries,
     lidar: StateSeries,
@@ -1887,9 +1469,6 @@ def write_report(
     if not available_start_times:
         raise RuntimeError("The bag contains no usable messages for the report")
     start_time = min(available_start_times)
-    imu_time = imu.time - start_time
-    raw_imu_time = raw_imu.time - start_time
-    lidar_time = lidar.time - start_time
     gps_time = gps.time - start_time
     output_time = mimosa_output.time - start_time
     awsim_time = awsim.time - start_time
@@ -1897,9 +1476,9 @@ def write_report(
     status_time = status.time - start_time
     plot_end_time = max(
         (
-            float(times[-1])
-            for times in (raw_imu_time, imu_time, lidar_time, gps_time, output_time, awsim_time)
-            if len(times) > 0
+            float(series.time[-1]) - start_time
+            for series in (raw_imu, imu, lidar, gps, mimosa_output, awsim)
+            if len(series) > 0
         ),
         default=0.0,
     )
@@ -1912,34 +1491,6 @@ def write_report(
         # The status topic may not report corrections; match their stamps to LiDAR states.
         lidar_corrections, _ = nearest_matches(lidar.time, mimosa_output.correction_stamp, 1.0e-6)
         output_sources[lidar_corrections] = 1
-
-    raw_imu_initial_pose_source = "the report origin with identity orientation"
-    raw_imu_initial_position = np.zeros(3)
-    raw_imu_initial_quaternion = np.asarray([0.0, 0.0, 0.0, 1.0])
-    raw_imu_reference = "none"
-    if len(mimosa_output) > 0:
-        raw_imu_initial_pose_source = "the first Mimosa output pose"
-        raw_imu_initial_position = mimosa_output.position[0]
-        raw_imu_initial_quaternion = mimosa_output.quaternion[0]
-        raw_imu_reference = "mimosa"
-    elif len(awsim) > 0:
-        raw_imu_initial_pose_source = "the first AWSIM ground-truth pose"
-        raw_imu_initial_position = awsim.position[0]
-        raw_imu_initial_quaternion = awsim.quaternion[0]
-        raw_imu_reference = "awsim"
-    raw_imu_integrated_position, raw_imu_integrated_rpy = integrate_imu_measurements(
-        raw_imu,
-        raw_imu_initial_position,
-        raw_imu_initial_quaternion,
-    )
-
-    lidar_matches, imu_matches = nearest_matches(imu.time, lidar.time, max_time_difference)
-    matched_time = lidar.time[lidar_matches] - start_time
-    position_delta = lidar.position[lidar_matches] - imu.position[imu_matches]
-    output_matches, imu_output_matches = nearest_matches(
-        imu.time, mimosa_output.time, max_time_difference
-    )
-    output_orientation_error_time = mimosa_output.time[output_matches] - start_time
 
     rotation = np.eye(3)
     translation = np.zeros(3)
@@ -1956,8 +1507,6 @@ def write_report(
             gps.position_enu[gps_for_alignment],
             gps_alignment,
         )
-    imu_position_aligned = transform_positions(imu.position, rotation, translation)
-    lidar_position_aligned = transform_positions(lidar.position, rotation, translation)
     output_position_aligned = transform_positions(
         mimosa_output.position, rotation, translation
     )
@@ -1975,49 +1524,7 @@ def write_report(
     awsim_position_aligned = transform_positions(
         awsim.position, awsim_rotation, awsim_translation
     )
-    if raw_imu_reference == "mimosa":
-        raw_imu_integrated_position = transform_positions(
-            raw_imu_integrated_position, rotation, translation
-        )
-    elif raw_imu_reference == "awsim":
-        raw_imu_integrated_position = transform_positions(
-            raw_imu_integrated_position, awsim_rotation, awsim_translation
-        )
-    else:
-        raw_imu_integrated_position = transform_positions(
-            raw_imu_integrated_position, rotation, np.zeros(3)
-        )
-
-    orientation_delta = wrapped_angle_difference_deg(
-        lidar.rpy_deg[lidar_matches], imu.rpy_deg[imu_matches]
-    )
-    imu_cumulative_position, imu_cumulative_rpy = accumulate_pose_deltas(imu)
-    lidar_cumulative_position, lidar_cumulative_rpy = accumulate_pose_deltas(lidar)
-    # The existing position figures are displayed in the GPS-aligned axes. Deltas
-    # are vectors, so apply the alignment rotation without its translation.
-    imu_cumulative_position = transform_positions(
-        imu_cumulative_position, rotation, np.zeros(3)
-    )
-    lidar_cumulative_position = transform_positions(
-        lidar_cumulative_position, rotation, np.zeros(3)
-    )
-    imu_cumulative_position = zero_at_first_position(imu_cumulative_position)
-    lidar_cumulative_position = zero_at_first_position(lidar_cumulative_position)
-    cumulative_position_delta = (
-        lidar_cumulative_position[lidar_matches]
-        - imu_cumulative_position[imu_matches]
-    )
-    cumulative_orientation_delta = wrapped_angle_difference_deg(
-        lidar_cumulative_rpy[lidar_matches], imu_cumulative_rpy[imu_matches]
-    )
-    output_orientation_error = wrapped_angle_difference_deg(
-        mimosa_output.rpy_deg[output_matches], imu.rpy_deg[imu_output_matches]
-    )
-
-    gt_found, gt_indices = nearest_matches(awsim.time, lidar.time, max_time_difference)
-    gt_of_update = np.full(len(lidar), -1)
-    gt_of_update[gt_found] = gt_indices
-    # Covariance at each update. Several messages can share the update stamp: the late
+    # Uncertainty at each LiDAR update. Several messages can share the update stamp: the late
     # correction messages are placed after the in-order samples, so that the stable sort
     # and side="right" pick the one published after the correction.
     sources = [mimosa_output]
@@ -2029,82 +1536,25 @@ def write_report(
     pose_time = pose_time[order]
     position_sigma = np.concatenate([position for position, _ in sigmas])[order]
     orientation_sigma = np.concatenate([orientation for _, orientation in sigmas])[order]
-    residual_figures = []
+    known = np.isfinite(position_sigma).all(axis=1) & np.isfinite(orientation_sigma).all(axis=1)
+    last = np.searchsorted(pose_time, lidar.time + 1.0e-6, side="right") - 1
+    update_time, last = lidar.time[last >= 0], last[last >= 0]
+    last = last[(np.abs(pose_time[last] - update_time) <= 1.0e-3) & known[last]]
+    sigma_time = pose_time[last] - start_time
+    position_sigma_at_update = (sigma_time, position_sigma[last])
+    orientation_sigma_at_update = (sigma_time, orientation_sigma[last])
+    # The first recorded covariance is the prior if it precedes the first LiDAR update.
+    initial_orientation_sigma = None
+    if len(last) and pose_time[np.argmax(known)] < pose_time[last[0]] - 1.0e-3:
+        first = np.argmax(known)
+        initial_orientation_sigma = (pose_time[first] - start_time, orientation_sigma[first])
 
-    # Error of the optimized state at each LiDAR update, against its marginal covariance.
-    # Positions are both relative to the first matched update, which removes the offset
-    # between the two frame origins.
-    state_matches = np.flatnonzero(gt_of_update >= 0)
-    state_last = np.searchsorted(pose_time, lidar.time[state_matches] + 1.0e-6, side="right") - 1
-    state_has_sigma = state_last >= 0
-    state_has_sigma[state_has_sigma] = (
-        np.abs(
-            pose_time[state_last[state_has_sigma]]
-            - lidar.time[state_matches][state_has_sigma]
-        )
-        <= 1.0e-3
-    )
-    if len(state_matches) > 0:
-        state_time = lidar.time[state_matches] - start_time
-        gt_state = gt_of_update[state_matches]
-        state_position_error = zero_at_first_position(
-            awsim_position_aligned[gt_state] - lidar_position_aligned[state_matches]
-        )
-        state_orientation_error = wrapped_angle_difference_deg(
-            awsim.rpy_deg[gt_state], lidar.rpy_deg[state_matches]
-        )
-        # The first recorded covariance is the prior if it precedes the first LiDAR update.
-        initial_orientation_sigma = None
-        known = np.flatnonzero(np.isfinite(orientation_sigma).all(axis=1))
-        if len(known) and pose_time[known[0]] < lidar.time[state_matches[0]] - 1.0e-3:
-            initial_orientation_sigma = (
-                pose_time[known[0]] - start_time,
-                orientation_sigma[known[0]],
-            )
-        for quantity, labels, unit, error, sigma in (
-            ("Position", ("x", "y", "z"), "m", state_position_error, position_sigma),
-            (
-                "Orientation",
-                ("Roll", "Pitch", "Yaw"),
-                "deg",
-                state_orientation_error,
-                orientation_sigma,
-            ),
-        ):
-            sigma = sigma[state_last[state_has_sigma]]
-            residual_figures.append(
-                update_residual_figure(
-                    f"{quantity} error per LiDAR update: GT - GTSAM state",
-                    labels,
-                    unit,
-                    (("GT - GTSAM state", state_time, error, "#8c564b"),),
-                    mode_spans,
-                    (state_time[state_has_sigma], sigma),
-                    initial_orientation_sigma if quantity == "Orientation" else None,
-                )
-            )
-
-    imu_position_aligned = zero_at_first_position(imu_position_aligned)
-    raw_imu_integrated_position = zero_at_first_position(raw_imu_integrated_position)
-    lidar_position_aligned = zero_at_first_position(lidar_position_aligned)
     output_position_aligned = zero_at_first_position(output_position_aligned)
     gps_position = zero_at_first_position(gps.position_enu)
     awsim_position_aligned = zero_at_first_position(awsim_position_aligned)
 
-    imu_gps_matches, gps_imu_matches = nearest_matches(
-        gps.time, imu.time, gps_max_time_difference
-    )
-    lidar_gps_matches, gps_lidar_matches = nearest_matches(
-        gps.time, lidar.time, gps_max_time_difference
-    )
     output_gps_matches, gps_output_matches = nearest_matches(
         gps.time, mimosa_output.time, gps_max_time_difference
-    )
-    imu_gps_error = (
-        imu_position_aligned[imu_gps_matches] - gps_position[gps_imu_matches]
-    )
-    lidar_gps_error = (
-        lidar_position_aligned[lidar_gps_matches] - gps_position[gps_lidar_matches]
     )
     gps_output_error = (
         gps_position[gps_output_matches] - output_position_aligned[output_gps_matches]
@@ -2119,299 +1569,229 @@ def write_report(
     output_gt_orientation_error = wrapped_angle_difference_deg(
         awsim.rpy_deg[gt_output_matches], mimosa_output.rpy_deg[output_gt_matches]
     )
-    imu_cumulative_gt_matches, gt_imu_cumulative_matches = nearest_matches(
-        awsim.time, imu.time, max_time_difference
+
+    pose_topics = [
+        (topics[key], role)
+        for key, role, series in (
+            ("odometry", "MIMOSA output and covariance", mimosa_output),
+            ("awsim", "ground truth", awsim),
+            ("lidar", "stamps of the LiDAR updates", lidar),
+        )
+        if len(series)
+    ]
+    gps_topics = [(topics["gps"], "GPS")] if len(gps) else []
+    mode_topics = [(topics["mode"], "navigation mode")] if mode_spans else []
+    error_time = output_time[output_gt_matches]
+    pose_caption = (
+        "<b>Left:</b> the closer blue is to black, the better. <b>Right:</b> the ground truth minus "
+        "the MIMOSA output; zero is perfect."
+        + (
+            " The band is the uncertainty MIMOSA claims. If it is realistic, almost all of the error "
+            "lies inside it. Click ±1σ in the legend to show the narrower bound."
+            if len(sigma_time)
+            else ""
+        )
+        + (" The background color is the navigation mode." if mode_spans else "")
     )
-    lidar_cumulative_gt_matches, gt_lidar_cumulative_matches = nearest_matches(
-        awsim.time, lidar.time, max_time_difference
+    realtime_details = (
+        "<p>The MIMOSA output is shown as it was available in real time: a LiDAR or radar correction "
+        "appears at the first output sample that includes it, not at the older stamp of its scan. "
+        "Each output sample is compared with the nearest ground truth sample within "
+        f"{max_time_difference:.6g} s.</p>"
+        + (
+            "<p>The uncertainty is the square root of the diagonal of the odometry covariance at "
+            "each LiDAR update, joined by straight lines.</p>"
+            if len(sigma_time)
+            else ""
+        )
     )
-    imu_cumulative_gt_position_error = (
-        awsim_position_aligned[gt_imu_cumulative_matches]
-        - imu_cumulative_position[imu_cumulative_gt_matches]
+    initial_details = (
+        "<p>The dotted line starts at the uncertainty of the initial state, before any LiDAR update. "
+        "It is off scale by default; use Autoscale to see it.</p>"
+        if initial_orientation_sigma is not None
+        else ""
     )
-    lidar_cumulative_gt_position_error = (
-        awsim_position_aligned[gt_lidar_cumulative_matches]
-        - lidar_cumulative_position[lidar_cumulative_gt_matches]
-    )
-    imu_cumulative_gt_orientation_error = wrapped_angle_difference_deg(
-        awsim.rpy_deg[gt_imu_cumulative_matches],
-        imu_cumulative_rpy[imu_cumulative_gt_matches],
-    )
-    lidar_cumulative_gt_orientation_error = wrapped_angle_difference_deg(
-        awsim.rpy_deg[gt_lidar_cumulative_matches],
-        lidar_cumulative_rpy[lidar_cumulative_gt_matches],
+    clock_details = (
+        f"<p>The mode and status stamps were shifted by {-clock_offset:+.3f} s, from the node clock "
+        "to the sensor clock.</p>"
+        if len(status) or mode_spans
+        else ""
     )
 
-    imu_error_time = imu.time[imu_gps_matches] - start_time
-    lidar_error_time = lidar.time[lidar_gps_matches] - start_time
-    output_error_time = mimosa_output.time[output_gps_matches] - start_time
-    output_gt_error_time = mimosa_output.time[output_gt_matches] - start_time
-    imu_cumulative_gt_error_time = imu.time[imu_cumulative_gt_matches] - start_time
-    lidar_cumulative_gt_error_time = lidar.time[lidar_cumulative_gt_matches] - start_time
-    figures = []
-    for component in range(3):
-        figures.append(
-            gps_component_figure(
-                component,
-                raw_imu_time,
-                raw_imu_integrated_position,
-                imu_time,
-                imu_position_aligned,
-                imu_cumulative_position,
-                lidar_time,
-                lidar_position_aligned,
-                lidar_cumulative_position,
-                output_time,
-                output_position_aligned,
-                gps_time,
-                gps_position,
-                awsim_time,
-                awsim_position_aligned,
-                imu_error_time,
-                imu_gps_error,
-                lidar_error_time,
-                lidar_gps_error,
-                output_error_time,
-                gps_output_error,
-                output_gt_error_time,
-                output_gt_position_error,
-                matched_time,
-                cumulative_position_delta,
-                imu_cumulative_gt_error_time,
-                imu_cumulative_gt_position_error,
-                lidar_cumulative_gt_error_time,
-                lidar_cumulative_gt_position_error,
-                output_sources,
-                output_sources[output_gps_matches],
-                output_sources[output_gt_matches],
-                mode_spans,
+    position_chips = error_chips(
+        error_time, output_gt_position_error, position_sigma_at_update, "m"
+    )
+    if len(awsim) > 1:
+        distance = np.linalg.norm(np.diff(awsim.position, axis=0), axis=1).sum()
+        position_chips.insert(0, Chip("distance travelled", f"{distance:,.0f} m"))
+
+    sections = []
+    if len(mimosa_output) or len(awsim) or len(gps):
+        sections.append(
+            Section(
+                "Position",
+                "Position of the vehicle relative to where each source started.",
+                [
+                    Plot(
+                        "Position and error",
+                        pose_caption
+                        + (
+                            " Click GPS in the legend to show it, and GPS minus MIMOSA on the right."
+                            if len(gps)
+                            else ""
+                        ),
+                        pose_figure(
+                            "Position",
+                            AXES,
+                            "m",
+                            (output_time, output_position_aligned),
+                            (awsim_time, awsim_position_aligned),
+                            (error_time, output_gt_position_error),
+                            position_sigma_at_update,
+                            None,
+                            (gps_time, gps_position),
+                            (output_time[output_gps_matches], gps_output_error),
+                            mode_spans,
+                        ),
+                    )
+                ],
+                chips=position_chips,
+                topics=style.used_topics(*pose_topics, *gps_topics, *mode_topics),
+                details=realtime_details
+                + "<p>Each trace is relative to its own first sample, so every trace begins at zero."
+                + (
+                    " GPS is converted from WGS84 to local east, north, up and matched within "
+                    f"{gps_max_time_difference:.6g} s. Alignment of MIMOSA and the ground truth to "
+                    f"GPS: {gps_alignment}."
+                    if len(gps)
+                    else ""
+                )
+                + f"</p>{clock_details}",
+            )
+        )
+    if len(mimosa_output) or len(awsim):
+        sections.append(
+            Section(
+                "Orientation",
+                "Roll, pitch and yaw of the vehicle.",
+                [
+                    Plot(
+                        "Orientation and error",
+                        pose_caption,
+                        pose_figure(
+                            "Orientation",
+                            ANGLES,
+                            "deg",
+                            (output_time, mimosa_output.rpy_deg),
+                            (awsim_time, awsim.rpy_deg),
+                            (error_time, output_gt_orientation_error),
+                            orientation_sigma_at_update,
+                            initial_orientation_sigma,
+                            mode_spans=mode_spans,
+                        ),
+                    )
+                ],
+                chips=error_chips(
+                    error_time, output_gt_orientation_error, orientation_sigma_at_update, "deg"
+                ),
+                topics=style.used_topics(*pose_topics, *mode_topics),
+                details=f"{realtime_details}<p>Orientations are absolute: they are not aligned to "
+                "GPS or to the first sample. The error size in the key numbers combines roll, pitch "
+                f"and yaw.</p>{initial_details}{clock_details}",
+            )
+        )
+    # A sensor that never connected and never updated the state is not part of this recording.
+    sensors = [
+        index
+        for index in range(len(SENSOR_NAMES))
+        if status.sensor_connected[:, index].any() or (output_sources == index).any()
+    ]
+    if len(status) > 0 and sensors:
+        sections.append(
+            Section(
+                "Sensor Updates",
+                "Whether each sensor was connected, and how often it updated the MIMOSA output.",
+                [
+                    Plot(
+                        "Sensor connection and update rate",
+                        "<b>Top:</b> green means connected and red means disconnected. <b>Below:</b> one bar "
+                        "per second for each sensor. All bars of a sensor at the same height is healthy. A "
+                        "lower bar is a second with fewer updates than usual, and a gap is no updates at "
+                        "all. Hover over a bar for the number."
+                        + (" The background color is the navigation mode." if mode_spans else ""),
+                        sensor_figure(
+                            status_time,
+                            status.sensor_connected,
+                            output_time,
+                            output_sources,
+                            sensors,
+                            plot_end_time,
+                            mode_spans,
+                        ),
+                    )
+                ],
+                chips=sensor_chips(output_time, output_sources, sensors, plot_end_time),
+                topics=style.used_topics(
+                    (topics["status"], "sensor connection and update source"),
+                    *([(topics["odometry"], "MIMOSA output")] if len(mimosa_output) else []),
+                ),
+                details="<p>Sensors that never connected are not shown. An output sample is a LiDAR or "
+                "radar update if it is the first one that includes a correction from that sensor. "
+                "All other samples are IMU updates. The usual number of updates is the median over "
+                "the seconds after the first update of the sensor. The bar height is relative to it, "
+                "so sensors with different rates can be compared. The last, incomplete second is left out.</p>"
+                f"{clock_details}",
+            )
+        )
+    if len(mimosa_output) or len(awsim) or len(gps):
+        sections.append(
+            Section(
+                "3D Trajectory",
+                "The path of the vehicle in space, drawn to scale.",
+                [
+                    Plot(
+                        "Trajectory",
+                        "Drag to rotate and scroll to zoom. The closer blue is to black, the better. The green "
+                        "point is the start and the red points are the ends of both paths."
+                        + (" Click GPS in the legend to show it." if len(gps) else ""),
+                        trajectory_figure(
+                            output_position_aligned, gps_position, awsim_position_aligned
+                        ),
+                    )
+                ],
+                topics=style.used_topics(*pose_topics[:-1] if len(lidar) else pose_topics, *gps_topics),
             )
         )
 
-    for component in range(3):
-        figures.append(
-            orientation_component_figure(
-                component,
-                raw_imu_time,
-                raw_imu_integrated_rpy,
-                raw_imu.rpy_deg,
-                imu_time,
-                imu.rpy_deg,
-                imu_cumulative_rpy,
-                lidar_time,
-                lidar.rpy_deg,
-                lidar_cumulative_rpy,
-                output_time,
-                mimosa_output.rpy_deg,
-                awsim_time,
-                awsim.rpy_deg,
-                matched_time,
-                orientation_delta,
-                output_orientation_error_time,
-                output_orientation_error,
-                output_gt_error_time,
-                output_gt_orientation_error,
-                matched_time,
-                cumulative_orientation_delta,
-                imu_cumulative_gt_error_time,
-                imu_cumulative_gt_orientation_error,
-                lidar_cumulative_gt_error_time,
-                lidar_cumulative_gt_orientation_error,
-                output_sources,
-                output_sources[output_matches],
-                output_sources[output_gt_matches],
-                mode_spans,
-            )
+    missing = [
+        f"{topics[key]} ({role})"
+        for key, role, series in (
+            ("odometry", "MIMOSA output", mimosa_output),
+            ("awsim", "ground truth", awsim),
+            ("lidar", "stamps of the LiDAR updates", lidar),
+            ("gps", "valid GPS fixes", gps),
+            ("mode", "navigation mode", mode),
+            ("status", "sensor connection and update source", status),
         )
-
-    figures.extend(residual_figures)
-
-    if len(status) > 0:
-        figures.append(sensor_connection_figure(status_time, status.sensor_connected))
-    if len(status) > 0 and len(mimosa_output) > 0:
-        figures.append(update_source_figure(output_time, output_sources))
-
-    figures.append(
-        gps_trajectory_figure(
-            raw_imu_integrated_position,
-            imu_position_aligned,
-            lidar_position_aligned,
-            imu_cumulative_position,
-            lidar_cumulative_position,
-            output_position_aligned,
-            gps_position,
-            awsim_position_aligned,
-        )
+        if len(series) == 0
+    ]
+    info = [
+        ("Recording name", bag_path.resolve().name),
+        ("Topic name", topics["odometry"]),
+        ("Length", f"{plot_end_time:.1f} s"),
+        ("Number of messages", f"{len(mimosa_output):,}"),
+        ("Git branch", git_branch),
+        ("Git commit", git_commit),
+    ]
+    style.write_page(
+        output,
+        "MIMOSA Report",
+        "",
+        sections,
+        missing=missing,
+        info=info,
+        embed_plotly=plotlyjs == "inline",
     )
-
-    from plotly.offline import get_plotlyjs, get_plotlyjs_version
-
-    plot_config = {"responsive": True, "displaylogo": False}
-    for figure in figures:
-        figure.update_layout(
-            font={"family": REPORT_FONT, "color": "#1f2a37"},
-            title_font={"size": 17},
-            paper_bgcolor="#ffffff",
-        )
-    nav_links = "".join(
-        f'<a href="#plot-{index}">{html.escape(figure.layout.title.text.split(":")[0].split(" (")[0])}</a>'
-        for index, figure in enumerate(figures)
-    )
-    if plotlyjs == "inline":
-        plotly_script = f"<script>{get_plotlyjs()}</script>"
-    else:
-        plotly_script = (
-            f'<script src="https://cdn.plot.ly/plotly-{get_plotlyjs_version()}.min.js"></script>'
-        )
-    # Every figure is loaded and released with scrolling. Browsers keep only about 16 WebGL
-    # contexts and blank the oldest graph beyond that, so none may stay loaded for good.
-    fragments = []
-    for index, figure in enumerate(figures):
-        figure_json = pio.to_json(
-            figure, validate=False, pretty=False, remove_uids=True
-        ).replace("</", "<\\/")
-        height = figure.layout.height or 500
-        fragments.append(
-            f"""
-<section class="card lazy-plot-container" id="plot-{index}" data-rendered="false">
-  <div id="lazy-plot-{index}" class="lazy-plot" style="height: {height}px">
-    <span>Plot loads when scrolled into view.</span>
-  </div>
-  <script type="application/json" class="plot-spec">{figure_json}</script>
-</section>
-"""
-        )
-
-    summary = summary_html(bag_path, git_branch, git_commit)
-    document = f"""<!doctype html>
-<html lang="en">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Mimosa Localization Report</title>
-  {plotly_script}
-  <style>
-    :root {{ --ink: #1f2a37; --muted: #5b6878; --line: #e3e8ef; --accent: #2563eb; }}
-    html {{ scroll-behavior: smooth; scroll-padding-top: 6.5rem; }}
-    body {{ margin: 0; background: #f4f6f9; color: var(--ink); font-family: {REPORT_FONT}; line-height: 1.55; }}
-    header {{ background: linear-gradient(120deg, #0f172a, #1e3a5f); color: #fff; padding: 2rem 1rem; }}
-    header > div, nav > div, main {{ max-width: 1500px; margin: 0 auto; }}
-    h1 {{ margin: 0; font-size: 1.6rem; font-weight: 600; }}
-    nav {{ position: sticky; top: 0; z-index: 10; background: rgba(255, 255, 255, 0.96); border-bottom: 1px solid var(--line); padding: 0.55rem 1rem; }}
-    nav > div {{ display: flex; flex-wrap: wrap; gap: 0.4rem; }}
-    nav a {{ white-space: nowrap; padding: 0.3rem 0.8rem; border: 1px solid var(--line); border-radius: 999px; color: var(--ink); font-size: 0.85rem; text-decoration: none; }}
-    nav a:hover, nav a:focus-visible {{ border-color: var(--accent); color: var(--accent); }}
-    main {{ padding: 1.25rem 1rem 3rem; }}
-    .card {{ background: #fff; border: 1px solid var(--line); border-radius: 12px; box-shadow: 0 1px 3px rgba(15, 23, 42, 0.06); padding: 0.75rem; margin-bottom: 1.25rem; overflow: hidden; }}
-    table {{ border-collapse: collapse; width: 100%; }}
-    th, td {{ border-bottom: 1px solid var(--line); padding: 0.55rem 0.8rem; text-align: left; overflow-wrap: anywhere; }}
-    tr:last-child > * {{ border-bottom: 0; }}
-    th {{ width: 11rem; color: var(--muted); font-weight: 600; }}
-    td {{ font-family: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace; font-size: 0.9rem; }}
-    summary {{ cursor: pointer; font-weight: 600; padding: 0.25rem 0.8rem; }}
-    .note {{ color: var(--muted); max-width: 100ch; padding: 0 0.8rem; font-size: 0.92rem; }}
-    .lazy-plot {{ width: 100%; display: flex; align-items: center; justify-content: center; color: var(--muted); }}
-    .lazy-plot.js-plotly-plot {{ display: block; }}
-  </style>
-</head>
-<body>
-  <header><div><h1>Mimosa Localization Report</h1></div></header>
-  <nav aria-label="Figures"><div>{nav_links}</div></nav>
-  <main>
-  <section class="card">{summary}</section>
-  <details class="card">
-  <summary>How to read this report</summary>
-  <p class="note">Mimosa output samples (including the Mimosa error traces) are colored by update source (mode/status stamps were shifted by {-clock_offset:+.3f} s from the node clock to the sensor clock): <span style="color:{SENSOR_COLORS[0]}">IMU</span>, <span style="color:{SENSOR_COLORS[1]}">LiDAR</span>, <span style="color:{SENSOR_COLORS[2]}">radar</span>, <span style="color:{SENSOR_COLORS[-1]}">unknown</span>.</p>
-  <p class="note">Mimosa output is shown as it was available in real time: a LiDAR/radar correction appears at the first output sample that includes it, not at the older timestamp of its scan.</p>
-  <p class="note">The AWSIM odometry stream is already expressed in ROS coordinates with Z-up.
-  Mimosa and AWSIM positions are aligned independently to GPS using {gps_alignment.upper()}.
-  The raw IMU pose trace is dead reckoned from angular velocity and linear acceleration. The
-  orientation field of the sensor_msgs/Imu message is shown as a separate orientation trace and
-  does not affect the integration. The first second is assumed
-  stationary to estimate gyroscope bias and world-frame stationary specific force, its initial
-  velocity is zero, and its initial pose is taken from
-  {raw_imu_initial_pose_source}. The raw measurements are
-  also plotted in dedicated three-axis figures. GPS alignment is not applied to orientations.
-  Mimosa output is paired to the
-  nearest AWSIM
-  ground-truth sample within {max_time_difference:.6g} s for position and orientation errors. GPS
-  is converted from WGS84 to local ENU and matched within {gps_max_time_difference:.6g} s. Each
-  position trace is relative to its own first sample, so every trace begins at (0, 0, 0). Errors
-  therefore show relative-motion differences from the start of each source. Only Mimosa output,
-  AWSIM ground truth, and their error are visible by default; the other traces can be enabled from
-  the legends. Source traces retain their original timestamps. The <code>pose_delta cumsum</code>
-  traces in the existing position, orientation, error, and 3D plots compose each source's recorded
-  body-frame deltas, anchored to its first recorded orientation; they do not derive increments by
-  subtracting absolute states. Each error subplot also includes AWSIM ground truth minus the IMU
-  cumsum and AWSIM ground truth minus the LiDAR cumsum.</p>
-  <p class="note">The GT - GTSAM state figures show the error of the optimized state itself at each
-  LiDAR update. Position errors are relative to the first matched update, so that error is zero there
-  by construction. The dashed lines are &plusmn;1 and 3&sigma; from the Mimosa odometry covariance at
-  each update; only 3&sigma; is shown until 1&sigma; is enabled from the legend. In the orientation
-  figure the dotted line starts at the 3&sigma; of the initial state, before any LiDAR update; it is
-  off scale by default, so use Autoscale to see it.</p>
-  </details>
-  {''.join(fragments)}
-  </main>
-  <script>
-    (() => {{
-      const plotConfig = {json.dumps(plot_config)};
-      const containers = document.querySelectorAll('.lazy-plot-container');
-
-      function renderPlot(container) {{
-        if (container.dataset.rendered === 'loading') container.dataset.releaseAfterLoad = 'false';
-        if (container.dataset.rendered !== 'false') return;
-        container.dataset.rendered = 'loading';
-        container.dataset.releaseAfterLoad = 'false';
-        const graph = container.querySelector('.lazy-plot');
-        const spec = JSON.parse(container.querySelector('.plot-spec').textContent);
-        graph.textContent = '';
-        Plotly.newPlot(graph, spec.data, spec.layout, plotConfig)
-          .then(() => {{
-            container.dataset.rendered = 'true';
-            if (container.dataset.releaseAfterLoad === 'true') releasePlot(container);
-          }})
-          .catch((error) => {{
-            container.dataset.rendered = 'error';
-            graph.textContent = `Could not render plot: ${{error}}`;
-          }});
-      }}
-
-      function releasePlot(container) {{
-        if (container.dataset.rendered === 'loading') {{
-          container.dataset.releaseAfterLoad = 'true';
-          return;
-        }}
-        if (container.dataset.rendered !== 'true') return;
-        const graph = container.querySelector('.lazy-plot');
-        const canvases = graph.querySelectorAll('canvas');
-        Plotly.purge(graph);
-        // Free the WebGL contexts now, not whenever the browser collects the removed canvases.
-        for (const canvas of canvases) {{
-          const context = canvas.getContext('webgl');
-          if (context) context.getExtension('WEBGL_lose_context')?.loseContext();
-        }}
-        graph.innerHTML = '<span>Plot loads when scrolled into view.</span>';
-        container.dataset.rendered = 'false';
-      }}
-
-      const observer = new IntersectionObserver(
-        (entries) => {{
-          for (const entry of entries) {{
-            if (entry.isIntersecting) renderPlot(entry.target);
-            else releasePlot(entry.target);
-          }}
-        }},
-        {{ rootMargin: '200px 0px' }}
-      );
-      containers.forEach((container) => observer.observe(container));
-    }})();
-  </script>
-</body>
-</html>
-"""
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(document, encoding="utf-8")
 
 
 def default_output_path(bag_path: Path) -> Path:
@@ -2503,6 +1883,14 @@ def main() -> int:
     write_report(
         output,
         args.bag.expanduser(),
+        {
+            "odometry": args.odometry_topic,
+            "awsim": args.awsim_topic,
+            "lidar": args.lidar_topic,
+            "gps": args.gps_topic,
+            "mode": args.mode_topic,
+            "status": args.status_topic,
+        },
         imu,
         raw_imu,
         lidar,

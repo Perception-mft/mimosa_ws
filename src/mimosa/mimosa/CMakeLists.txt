@@ -41,8 +41,9 @@ file(GLOB_RECURSE MIMOSA_SOURCES CONFIGURE_DEPENDS
 add_library(${PROJECT_NAME}_lib ${MIMOSA_SOURCES})
 target_compile_features(${PROJECT_NAME}_lib PUBLIC cxx_std_17)
 target_compile_definitions(${PROJECT_NAME}_lib PUBLIC USE_OPENMP=1)
-# Verbose output, independent of the build type: publishes /mast/navigation/status.
-option(MIMOSA_VERBOSE "Publish the navigation system status" OFF)
+# Verbose output, independent of the build type: publishes /mast/navigation/status,
+# lidar/geometric/pose_innovation, lidar/manager/imu_prediction and graph/imu_bias_innovation.
+option(MIMOSA_VERBOSE "Publish the navigation system status, the LiDAR pose innovation, the IMU prediction and the IMU bias innovation" OFF)
 if(MIMOSA_VERBOSE)
   target_compile_definitions(${PROJECT_NAME}_lib PRIVATE MIMOSA_VERBOSE)
 endif()
@@ -71,7 +72,7 @@ install(DIRECTORY launch/ DESTINATION share/${PROJECT_NAME}/launch
 install(PROGRAMS
   scripts/dataset_evaluation.py scripts/topic_to_file.py
   scripts/tum_path_publisher.py scripts/mimosa_report.py
-  scripts/plot_imu_report.py scripts/lidar_bag_report.py
+  scripts/plot_imu_report.py scripts/lidar_bag_report.py scripts/report_style.py
   scripts/batch_process.sh scripts/run_mimosa_bag.sh
   DESTINATION lib/${PROJECT_NAME})
 
