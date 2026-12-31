@@ -284,10 +284,10 @@ class ImuReport:
         # Drawn in this order, so the noisy total error stays behind the biases. Its opacity is per point and adds up
         # where points overlap, so it is very low. The biases have no point size: they are drawn as plain lines.
         curves = [(series, name, color, size, opacity) for series, name, color, size, opacity in (
-            (biases.get(options.error_topic), "all errors (total)", style.MUTED, 2, 0.06),
+            (biases.get(options.error_topic), "all errors (total)", style.AQUA, 2, 0.06),
             (add_biases(long_term, biases.get(options.short_term_bias_topic)),
              "long + short-term bias", style.ORANGE, None, 0.12),
-            (long_term, "long-term bias", style.INK, None, 0.4),
+            (long_term, "long-term bias", style.VIOLET, None, 0.8),
             (biases[options.bias_topic], "MIMOSA estimate", style.BLUE, 4, 1.0),
         ) if series is not None]
 
